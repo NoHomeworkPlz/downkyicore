@@ -1,0 +1,2 @@
+Temporary marker used to verify that the Sync Fork workflow can push with GITHUB_TOKEN.
+This file is removed automatically by the next Sync Fork run.
