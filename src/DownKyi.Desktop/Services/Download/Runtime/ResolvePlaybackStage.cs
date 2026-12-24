@@ -57,7 +57,11 @@ internal sealed class ResolvePlaybackStage : IDownloadPipelineStage
             if (context.StagingDirectory != null)
             {
                 Directory.CreateDirectory(context.StagingDirectory);
-                await AdoptRecordedTransfersAsync(context, cancellationToken).ConfigureAwait(true);
+                if (!context.HasFinalMedia && !context.IsInteractive)
+                {
+                    await AdoptRecordedTransfersAsync(context, cancellationToken).ConfigureAwait(true);
+                }
+
                 path = context.StagingDirectory;
             }
         }
@@ -136,7 +140,7 @@ internal sealed class ResolvePlaybackStage : IDownloadPipelineStage
         out string? transferKey,
         out string? filePath)
     {
-        var keyPrefix = string.Create(CultureInfo.InvariantCulture, $"{streamId}_");
+        var keyPrefix = string.Create(CultureInfo.InvariantCulture, $"{context.TransferKeyPrefix}{streamId}_");
         foreach (var key in context.Input.CompletedTransferKeys)
         {
             if (!key.StartsWith(keyPrefix, StringComparison.Ordinal) ||

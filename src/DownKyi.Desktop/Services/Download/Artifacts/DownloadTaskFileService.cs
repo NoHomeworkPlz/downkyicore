@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Security.Cryptography;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using DownKyi.Application.Diagnostics;
@@ -91,19 +94,10 @@ internal sealed class DownloadTaskFileService
 
     public async Task<OperationResult> PublishAsync(
         DownloadExecutionContext context,
-        string key,
-        string stagedFile,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(context);
-        ArgumentException.ThrowIfNullOrWhiteSpace(key);
-        ArgumentException.ThrowIfNullOrWhiteSpace(stagedFile);
-        if (_staging == null || _stateWriter == null || context.StagingDirectory == null)
-        {
-            throw new InvalidOperationException("Task-private staging is required for publication.");
-        }
-
-        if (!context.ArtifactsValidated)
+        if (context.ValidatedOutput is not { } validated)
         {
             return OperationResult.Failure(new OperationError(
                 "download.publish.unvalidated",
@@ -111,7 +105,53 @@ internal sealed class DownloadTaskFileService
                 OperationErrorKind.Validation));
         }
 
-        var fullSource = Path.GetFullPath(stagedFile);
+        var published = CheckPublishedDestinations(context, validated);
+        if (!published.IsSuccess || validated.Artifacts.All(artifact => artifact.AlreadyPublished))
+        {
+            return published;
+        }
+
+        foreach (var artifact in validated.PendingArtifacts)
+        {
+            if (context.PublishedArtifacts.ContainsKey(artifact.Key))
+            {
+                continue;
+            }
+
+            var result = await PublishArtifactAsync(context, artifact, cancellationToken).ConfigureAwait(true);
+            if (!result.IsSuccess)
+            {
+                return result;
+            }
+        }
+
+        return CheckPublishedDestinations(context, validated);
+    }
+
+    internal static OperationResult CheckPublishedDestinations(
+        DownloadExecutionContext context,
+        DownloadActionExecutionSummary validated) =>
+        validated.Artifacts.All(artifact => !artifact.AlreadyPublished ||
+            context.PublishedArtifacts.TryGetValue(artifact.Key, out var path) && path == artifact.Path) &&
+        context.PublishedArtifacts.Values.All(path => context.CheckPublishedFile(path).IsUsable)
+            ? OperationResult.Success()
+            : OperationResult.Failure(new OperationError(
+                "download.validate.published-missing",
+                "A published download destination is missing or has changed.",
+                OperationErrorKind.Conflict));
+
+    private async Task<OperationResult> PublishArtifactAsync(
+        DownloadExecutionContext context,
+        ValidatedDownloadArtifact artifact,
+        CancellationToken cancellationToken)
+    {
+        if (_staging == null || _stateWriter == null || context.StagingDirectory == null)
+        {
+            throw new InvalidOperationException("Task-private staging is required for publication.");
+        }
+
+        var key = artifact.Key;
+        var fullSource = Path.GetFullPath(artifact.Path);
         var stagingPath = Path.GetFullPath(context.StagingDirectory);
         var comparison = OperatingSystem.IsWindows()
             ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
@@ -120,7 +160,9 @@ internal sealed class DownloadTaskFileService
             throw new InvalidOperationException("Only a task-private staged file may be published.");
         }
 
-        var integrity = DownloadFileIntegrity.Check(fullSource);
+        var integrity = key == DownloadArtifactIdentity.DanmakuXmlTransferKey
+            ? context.CheckDanmakuXml(fullSource, cancellationToken)
+            : artifact.CheckStaged();
         if (!integrity.IsUsable)
         {
             return OperationResult.Failure(new OperationError(
@@ -132,13 +174,69 @@ internal sealed class DownloadTaskFileService
         var outputRoot = Path.GetDirectoryName(Path.GetFullPath(context.Input.OutputBasePath))!;
         var destination = Path.Combine(outputRoot, Path.GetFileName(fullSource));
         context.EnsureActive(cancellationToken);
-        var publishing = await FingerprintAsync(key, fullSource, cancellationToken).ConfigureAwait(true);
-        await _stateWriter.BeginPublishingArtifactAsync(
-            context.TaskId, publishing, cancellationToken).ConfigureAwait(true);
-        context.EnsureActive(cancellationToken);
+        var isPackage = key == DownloadArtifactIdentity.InteractivePackageKey;
+        var stamp = isPackage ? artifact.PackageStamp : DownloadFileStamp.Read(fullSource);
+        if (stamp == null)
+        {
+            return OperationResult.Failure(new OperationError(
+                "download.publish.invalid",
+                "The staged download is missing or redirected.",
+                OperationErrorKind.Validation));
+        }
+
+        DownloadPublishingArtifact publishing;
         try
         {
-            File.Move(fullSource, destination, overwrite: false);
+            publishing = await FingerprintAsync(key, fullSource, cancellationToken).ConfigureAwait(true);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return OperationResult.Failure(new OperationError(
+                "download.publish.invalid", "The staged download could not be verified.", OperationErrorKind.Conflict));
+        }
+
+        if (isPackage)
+        {
+            await _stateWriter.UpdateOutputFileSizeAsync(
+                context.TaskId, DownKyi.Core.Utils.Format.FormatFileSize(publishing.Length), cancellationToken)
+                .ConfigureAwait(true);
+        }
+
+        if (context.VerifiedPendingArtifact is { } pending && pending.Key == key)
+        {
+            if (pending != publishing)
+            {
+                return OperationResult.Failure(new OperationError(
+                    "download.publish.reconcile",
+                    "The staged file no longer matches the pending publication.",
+                    OperationErrorKind.Conflict));
+            }
+        }
+        else
+        {
+            await _stateWriter.BeginPublishingArtifactAsync(
+                context.TaskId, publishing, cancellationToken).ConfigureAwait(true);
+        }
+
+        context.EnsureActive(cancellationToken);
+        if (!stamp.Value.Matches(fullSource) || !isPackage && stamp.Value.Length != publishing.Length)
+        {
+            return OperationResult.Failure(new OperationError(
+                "download.publish.reconcile",
+                "The staged file changed during publication.",
+                OperationErrorKind.Conflict));
+        }
+
+        try
+        {
+            if (isPackage)
+            {
+                Directory.Move(fullSource, destination);
+            }
+            else
+            {
+                File.Move(fullSource, destination, overwrite: false);
+            }
         }
         catch (IOException exception)
         {
@@ -153,15 +251,27 @@ internal sealed class DownloadTaskFileService
 
         await _stateWriter.RecordPublishedArtifactAsync(
             context.TaskId, publishing, destination, CancellationToken.None).ConfigureAwait(true);
-        context.PublishedArtifacts[key] = destination;
+        context.RecordPublishedArtifact(key, destination, stamp.Value);
         return OperationResult.Success();
     }
 
-    public async Task<(DownloadTask Task, bool CanRun)> ReconcilePublishingAsync(
+    public Task<(DownloadTask Task, bool CanRun)> ReconcileAtStartupAsync(
         DownloadTask task,
+        CancellationToken cancellationToken) =>
+        ReconcilePublishingAsync(task, deferStagedVerification: true, cancellationToken);
+
+    public Task<(DownloadTask Task, bool CanRun)> ReconcilePublishingAsync(
+        DownloadTask task,
+        CancellationToken cancellationToken) =>
+        ReconcilePublishingAsync(task, deferStagedVerification: false, cancellationToken);
+
+    private async Task<(DownloadTask Task, bool CanRun)> ReconcilePublishingAsync(
+        DownloadTask task,
+        bool deferStagedVerification,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(task);
+        cancellationToken.ThrowIfCancellationRequested();
         var publishing = task.Output.PublishingArtifact;
         if (publishing == null)
         {
@@ -179,9 +289,7 @@ internal sealed class DownloadTaskFileService
         var destination = Path.Combine(
             Path.GetDirectoryName(Path.GetFullPath(task.Output.BasePath))!,
             publishing.FileName);
-        var stagedExists = File.Exists(stagedFile);
-        var destinationExists = File.Exists(destination);
-        if (destinationExists)
+        if (Path.Exists(destination))
         {
             if (!await MatchesFingerprintAsync(destination, publishing, cancellationToken).ConfigureAwait(true))
             {
@@ -195,8 +303,13 @@ internal sealed class DownloadTaskFileService
             return (published, true);
         }
 
-        if (stagedExists)
+        if (Path.Exists(stagedFile))
         {
+            if (deferStagedVerification && task.Phase is DownloadPhase.Queued or DownloadPhase.Downloading or DownloadPhase.Pausing)
+            {
+                return (task, true);
+            }
+
             if (!await MatchesFingerprintAsync(stagedFile, publishing, cancellationToken)
                 .ConfigureAwait(true))
             {
@@ -218,22 +331,78 @@ internal sealed class DownloadTaskFileService
         return (missing, true);
     }
 
+    private static async Task<DownloadPublishingArtifact> FingerprintDirectoryAsync(
+        string directory, CancellationToken cancellationToken)
+    {
+        var root = Path.GetFullPath(directory);
+        var pending = new Stack<string>();
+        var files = new List<string>();
+        pending.Push(root);
+        while (pending.TryPop(out var current))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+            {
+                throw new IOException("A redirected package directory cannot be published.");
+            }
+            foreach (var entry in Directory.EnumerateFileSystemEntries(current))
+            {
+                var attributes = File.GetAttributes(entry);
+                if ((attributes & FileAttributes.ReparsePoint) != 0)
+                {
+                    throw new IOException("A redirected package file cannot be published.");
+                }
+                if ((attributes & FileAttributes.Directory) != 0) pending.Push(entry);
+                else files.Add(entry);
+            }
+        }
+        if (files.Count == 0) throw new IOException("An empty package cannot be published.");
+
+        var entries = new List<PackageFingerprintEntry>(files.Count);
+        long total = 0;
+        files.Sort(StringComparer.Ordinal);
+        foreach (var file in files)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var (length, digest) = await HashFileAsync(file, cancellationToken).ConfigureAwait(false);
+            total = checked(total + length);
+            entries.Add(new PackageFingerprintEntry(Path.GetRelativePath(root, file).Replace('\\', '/'), length, digest));
+        }
+
+        var content = JsonSerializer.SerializeToUtf8Bytes(entries);
+        return new DownloadPublishingArtifact(DownloadArtifactIdentity.InteractivePackageKey, Path.GetFileName(root), total,
+            Convert.ToHexString(SHA256.HashData(content)));
+    }
+
+    private sealed record PackageFingerprintEntry(string Path, long Length, string Sha256);
+
     private static async Task<DownloadPublishingArtifact> FingerprintAsync(
         string key,
         string path,
         CancellationToken cancellationToken)
     {
+        if (key == DownloadArtifactIdentity.InteractivePackageKey)
+        {
+            return await FingerprintDirectoryAsync(path, cancellationToken).ConfigureAwait(false);
+        }
+
         if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
         {
             throw new IOException("A redirected file cannot be published.");
         }
 
+        var (length, digest) = await HashFileAsync(path, cancellationToken).ConfigureAwait(false);
+        return new DownloadPublishingArtifact(key, Path.GetFileName(path), length, digest);
+    }
+
+    private static async Task<(long Length, string Digest)> HashFileAsync(
+        string path, CancellationToken cancellationToken)
+    {
         using var stream = new FileStream(path, FileMode.Open, FileAccess.Read,
             FileShare.Read, 1024 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
         var length = stream.Length;
         var digest = await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false);
-        return new DownloadPublishingArtifact(key, Path.GetFileName(path), length,
-            Convert.ToHexString(digest));
+        return (length, Convert.ToHexString(digest));
     }
 
     private static async Task<bool> MatchesFingerprintAsync(
@@ -241,14 +410,21 @@ internal sealed class DownloadTaskFileService
         DownloadPublishingArtifact expected,
         CancellationToken cancellationToken)
     {
-        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+        var isPackage = expected.Key == DownloadArtifactIdentity.InteractivePackageKey;
+        try
+        {
+            if (DownloadFileStamp.Read(path, isPackage) is not { } stamp || !isPackage && stamp.Length != expected.Length)
+            {
+                return false;
+            }
+
+            var actual = await FingerprintAsync(expected.Key, path, cancellationToken).ConfigureAwait(false);
+            return actual == expected && stamp.Matches(path);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             return false;
         }
-
-        var actual = await FingerprintAsync(expected.Key, path, cancellationToken)
-            .ConfigureAwait(false);
-        return actual.Length == expected.Length && actual.Sha256 == expected.Sha256;
     }
 
     public Task CleanupStagingAsync(DownloadTask completedTask)

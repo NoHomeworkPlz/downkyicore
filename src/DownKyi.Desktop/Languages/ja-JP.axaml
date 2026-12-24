@@ -3,6 +3,7 @@
                     xmlns:system="clr-namespace:System;assembly=mscorlib">
     <system:String x:Key="AppName">DownKyi</system:String>
     <system:String x:Key="Unknown">不明</system:String>
+    <system:String x:Key="InteractiveDownloadNotice">インタラクティブ動画は全クリップとオフライン再生ページを含むフォルダーに保存されます。字幕は言語設定に応じて各クリップで選択されます。一部の分岐には未対応です。</system:String>
     <system:String x:Key="InterfaceLanguage">表示言語</system:String>
     <system:String x:Key="RestartToApplyLanguage">言語設定を保存しました。反映するには DownKyi を再起動してください。</system:String>
     <system:String x:Key="LanguageRestartHint">選択した言語は再起動後に反映されます。</system:String>
@@ -230,7 +231,8 @@
     <system:String x:Key="DownloadFailureRuntimeDetails">ダウンロードサービスを続行できません。DownKyi を再起動してください。それでも失敗する場合は、「設定 → 概要とフィードバック」で診断パッケージをエクスポートしてください。</system:String>
     <system:String x:Key="DownloadFailureLegacyDetails">このタスクは廃止されたダウンローダーを使用しているため、直接再試行できません。動画を再解析して新しいタスクを作成してください。</system:String>
     <system:String x:Key="DownloadFailurePublicationRecoveryDetails">前回の出力ファイルが確定したかどうかを安全に確認できないため、このタスクは直接再試行できません。同名のファイルを確認し、失敗したタスクを削除してから、動画を再解析して新しいタスクを作成してください。</system:String>
-    <system:String x:Key="DownloadFailurePublishedArtifactDetails">確定済みのダウンロードファイルが見つからないか破損しているため、元のタスクを直接再試行できません。同名の破損ファイルがあれば移動または削除し、失敗したタスクを削除してから、動画を再解析して新しいタスクを作成してください。</system:String>
+    <system:String x:Key="DownloadFailurePublishedArtifactDetails">保存済みのファイルが見つかりません。「再ダウンロード」を選ぶと、不足分だけを取得し、正常なファイルはそのまま残します。</system:String>
+    <system:String x:Key="DownloadFailureInvalidPublishedArtifactDetails">保存済みのファイルが破損しているか、読み取れません。アクセス権を確認するか、破損したファイルを移動してから「再ダウンロード」を選んでください。既存のファイルは上書きされません。</system:String>
     <system:String x:Key="DownloadFailureGenericDetails">原因を特定できません。「再ダウンロード」を押してください。再び失敗する場合は、「設定 → 概要とフィードバック」で診断パッケージをエクスポートしてください。</system:String>
     <system:String x:Key="SubtitleDownloadFailed">字幕のダウンロードに失敗しました</system:String>
     <system:String x:Key="DownloadRuntimeUnavailable">ダウンロードサービスを起動できませんでした。DownKyi を再起動し、ログを確認してください。</system:String>
@@ -255,6 +257,10 @@
     <system:String x:Key="PressEnterToApplySettingTip">Enter を押して設定を適用します</system:String>
     <system:String x:Key="Basic">基本</system:String>
     <system:String x:Key="Theme">テーマ</system:String>
+    <system:String x:Key="HomePageThemeLabel">ホーム画面のテーマ</system:String>
+    <system:String x:Key="HomePageThemeClassic">クラシック</system:String>
+    <system:String x:Key="HomePageThemeProjectorEye">映写の眼</system:String>
+    <system:String x:Key="HomePageThemeWave">波形</system:String>
     <system:String x:Key="ThemeLight">ライト</system:String>
     <system:String x:Key="ThemeDark">ダーク</system:String>
     <system:String x:Key="ThemeAuto">システム設定</system:String>
