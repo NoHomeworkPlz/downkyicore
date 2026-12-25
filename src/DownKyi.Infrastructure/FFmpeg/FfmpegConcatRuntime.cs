@@ -78,9 +78,7 @@ internal sealed class FfmpegConcatRuntime
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var temporaryOutput = Path.Combine(
-                    outputDirectory,
-                    $".{Path.GetFileNameWithoutExtension(outputFile)}-{Guid.NewGuid():N}.partial.mp4");
+                var temporaryOutput = FfmpegCommandFactory.CreateTemporaryOutputPath(outputDirectory, ".mp4");
                 try
                 {
                     progress?.Invoke($"FFmpeg {strategy}");
@@ -94,6 +92,7 @@ internal sealed class FfmpegConcatRuntime
                     var processResult = await _processRunner
                         .RunAsync(command, ConcatTimeout, cancellationToken)
                         .ConfigureAwait(false);
+                    cancellationToken.ThrowIfCancellationRequested();
                     if (!processResult.Succeeded)
                     {
                         _logger.LogErrorMessage(processResult.FormatFailureDiagnostic(command.Operation));
@@ -112,6 +111,7 @@ internal sealed class FfmpegConcatRuntime
                         return FfmpegOperationResult.Failure("FFmpeg did not produce a non-empty output.", FfmpegOperationFailureKind.OutputInvalid);
                     }
 
+                    cancellationToken.ThrowIfCancellationRequested();
                     File.Move(temporaryOutput, outputFile, overwrite: overwriteDestination);
                     return new FfmpegOperationResult(
                         true,

@@ -122,22 +122,17 @@ internal class FollowerViewModel : ViewModelBase
 
         try
         {
-            var data = await _friendRelationCoordinator
-                .LoadFollowerPageAsync(_mid, current, NumberInPage, cancellationToken)
-                .ConfigureAwait(true);
-            cancellationToken.ThrowIfCancellationRequested();
-            if (_loadCancellation?.Token != cancellationToken)
-            {
-                return;
-            }
-
-            if (data?.List == null || data.List.Count == 0)
-            {
-                ContentVisibility = false;
-                LoadingVisibility = false;
-                NoDataVisibility = true;
-                return;
-            }
+            var (pager, data) = await Pager.LoadAvailablePageAsync(current,
+                (page, token) => _friendRelationCoordinator.LoadFollowerPageAsync(_mid, page, NumberInPage, token),
+                result =>
+                {
+                    var count = (int)Math.Ceiling((double)(result?.Total ?? 0) / NumberInPage);
+                    return _settingsStore.Current.User?.Mid == _mid ? count : Math.Min(5, count);
+                },
+                cancellationToken).ConfigureAwait(true);
+            if (_loadCancellation?.Token != cancellationToken) return;
+            if (!ReferenceEquals(Pager, pager)) ReplacePager(pager);
+            if (data?.List is not { Count: > 0 }) return;
 
             Contents.AddRange(data.List.Select(item => new FriendInfo(
                 Navigation,
@@ -149,20 +144,7 @@ internal class FollowerViewModel : ViewModelBase
                 Sign = item.Sign
             }));
 
-            var userInfo = _settingsStore.Current.User;
-            if (userInfo != null && userInfo.Mid == _mid)
-            {
-                Pager.Count = (int)Math.Ceiling((double)data.Total / NumberInPage);
-            }
-            else
-            {
-                var page = (int)Math.Ceiling((double)data.Total / NumberInPage);
-                Pager.Count = page > 5 ? 5 : page;
-            }
-
             ContentVisibility = true;
-            LoadingVisibility = false;
-            NoDataVisibility = false;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -172,17 +154,13 @@ internal class FollowerViewModel : ViewModelBase
             or ArgumentException or FormatException or Newtonsoft.Json.JsonException)
         {
             _logger.LogErrorMessage("Follower page loading failed.", e);
-            if (_loadCancellation?.Token == cancellationToken)
-            {
-                ContentVisibility = false;
-                LoadingVisibility = false;
-                NoDataVisibility = true;
-            }
         }
         finally
         {
             if (_loadCancellation?.Token == cancellationToken)
             {
+                LoadingVisibility = false;
+                NoDataVisibility = !ContentVisibility;
                 IsEnabled = true;
             }
         }
@@ -238,7 +216,7 @@ internal class FollowerViewModel : ViewModelBase
         InitView();
 
 
-        ReplacePager(new CustomPagerViewModel(1, (int)Math.Ceiling((double)1 / NumberInPage)));
+        ReplacePager(new CustomPagerViewModel(1, 1));
         Pager.Current = 1;
     }
 

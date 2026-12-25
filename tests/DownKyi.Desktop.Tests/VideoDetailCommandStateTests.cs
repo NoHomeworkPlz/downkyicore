@@ -28,6 +28,56 @@ namespace DownKyi.Desktop.Tests;
 public sealed class VideoDetailCommandStateTests
 {
     [AvaloniaFact]
+    public async Task ClipboardDuplicateKeepsTheActiveVideoAndDoesNotGrowNavigationHistory()
+    {
+        EnsureProductLanguageResources();
+        var token = TestContext.Current.CancellationToken;
+        var path = Path.Combine(Path.GetTempPath(), $"downkyi-video-navigation-{Guid.NewGuid():N}.json");
+        try
+        {
+            using var settings = new SettingsStore(path);
+            var loads = new List<Task>();
+            using var navigation = new AvaloniaNavigationService(route =>
+            {
+                Assert.Equal(AppRoute.VideoDetail, route);
+                var workflow = new VideoDetailWorkflowCoordinatorStub
+                {
+                    DetailResult = VideoDetailParseResult.From(new VideoInfoView(),
+                        [new VideoSection { VideoPages = [new VideoPage { Cid = 1 }] }])
+                };
+                var page = new VideoDetailViewModel(new DesktopInteractionContextStub(),
+                    new ClipboardServiceStub(), settings, workflow, new VideoDetailDownloadCoordinatorStub(),
+                    NullLogger<VideoDetailViewModel>.Instance);
+                loads.Add(WaitUntilExecutableAfterDisabled(page.InputCommand));
+                return page;
+            }, static action => action());
+            var search = new SearchService(settings, navigation);
+            const string input = "BV17x411w7KC";
+            Assert.True(search.BiliInput(input, AppRoute.Index));
+            await Assert.Single(loads).WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(true);
+            var first = Assert.IsType<VideoDetailViewModel>(navigation.GetActiveView(AppNavigationRegion.Main));
+            Assert.NotNull(first.UiState.VideoInfoView);
+
+            Assert.True(search.BiliInput(input, AppRoute.Index, suppressDuplicateVideoNavigation: true));
+            Assert.Same(first, navigation.GetActiveView(AppNavigationRegion.Main));
+            Assert.False(navigation.CanGoBack(AppNavigationRegion.Main));
+            await Assert.Single(loads).ConfigureAwait(true);
+
+            Assert.True(search.BiliInput(input, AppRoute.Index));
+            await loads[1].WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(true);
+            var manual = navigation.GetActiveView(AppNavigationRegion.Main);
+            Assert.NotSame(first, manual);
+            Assert.True(search.BiliInput("BV1G1421D7mL", AppRoute.Index, suppressDuplicateVideoNavigation: true));
+            await loads[2].WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(true);
+            Assert.NotSame(manual, navigation.GetActiveView(AppNavigationRegion.Main));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [AvaloniaFact]
     public async Task SubmittedDownloadReleasesVideoPageForAnotherTask()
     {
         EnsureProductLanguageResources();
@@ -239,6 +289,157 @@ public sealed class VideoDetailCommandStateTests
     }
 
     [AvaloniaFact]
+    public async Task InputChangesCommandAvailabilityOnlyAtOperationBoundariesAndClearsOldSectionsOnce()
+    {
+        EnsureProductLanguageResources();
+        using var settings = new SettingsStore(Path.Combine(
+            Path.GetTempPath(), $"downkyi-input-state-{Guid.NewGuid():N}.json"));
+        using var workflow = new VideoDetailWorkflowCoordinatorStub();
+        using var viewModel = new VideoDetailViewModel(
+            new DesktopInteractionContextStub(), new ClipboardServiceStub(), settings, workflow,
+            new VideoDetailDownloadCoordinatorStub(), NullLogger<VideoDetailViewModel>.Instance);
+        var inputAvailability = new List<bool>();
+        var addAvailability = new List<bool>();
+        var resetCount = 0;
+        viewModel.VideoSections.Add(new VideoSection());
+        viewModel.VideoSections.CollectionChanged += (_, _) => resetCount++;
+        viewModel.InputCommand.CanExecuteChanged += (_, _) => inputAvailability.Add(viewModel.InputCommand.CanExecute(null));
+        viewModel.AddToDownloadCommand.CanExecuteChanged += (_, _) => addAvailability.Add(viewModel.AddToDownloadCommand.CanExecute(null));
+
+        var completion = WaitUntilExecutableAfterDisabled(viewModel.InputCommand);
+        viewModel.InputCommand.Execute(new BilibiliBvidInput("BV17x411w7KC"));
+        await completion.WaitAsync(TestContext.Current.CancellationToken).ConfigureAwait(true);
+
+        Assert.Equal([false, true], inputAvailability);
+        Assert.Equal([false, true], addAvailability);
+        Assert.Equal(1, resetCount);
+        Assert.Empty(viewModel.VideoSections);
+        Assert.Equal(VideoDetailDisplayState.Empty, viewModel.UiState.DisplayState);
+        Assert.Equal(VideoDetailOperationStatus.Error, viewModel.UiState.OperationStatus);
+
+        var busyChanges = 0;
+        var offThreadChanges = 0;
+        viewModel.UiState.InputText = " ";
+        viewModel.UiState.IsBusyChanged += () => busyChanges++;
+        void CheckThread(object? sender, EventArgs e)
+        {
+            if (!Dispatcher.UIThread.CheckAccess()) Interlocked.Increment(ref offThreadChanges);
+        }
+
+        viewModel.UiState.PropertyChanged += CheckThread;
+        viewModel.InputCommand.CanExecuteChanged += CheckThread;
+        viewModel.AddToDownloadCommand.CanExecuteChanged += CheckThread;
+        completion = WaitUntilExecutableAfterDisabled(viewModel.InputCommand);
+        await Task.Run(() => viewModel.InputCommand.Execute(null), TestContext.Current.CancellationToken).ConfigureAwait(true);
+        await completion.WaitAsync(TestContext.Current.CancellationToken).ConfigureAwait(true);
+
+        Assert.Equal(0, offThreadChanges);
+        Assert.Equal(0, busyChanges);
+        Assert.Equal(1, resetCount);
+        Assert.Equal(VideoDetailDisplayState.Idle, viewModel.UiState.DisplayState);
+        Assert.False(viewModel.UiState.IsOperationStatusVisible);
+    }
+
+    [AvaloniaFact]
+    public async Task SharedMediaLoadsAndInvalidInputPreservesTheLoadedSelection()
+    {
+        EnsureProductLanguageResources();
+        using var settings = new SettingsStore(Path.Combine(
+            Path.GetTempPath(), $"downkyi-shared-input-{Guid.NewGuid():N}.json"));
+        var page = new VideoPage { Bvid = "BV1G1421D7mL" };
+        var section = new VideoSection { VideoPages = [page] };
+        var info = new VideoInfoView();
+        using var workflow = new VideoDetailWorkflowCoordinatorStub
+        {
+            DetailResult = VideoDetailParseResult.From(info, [section])
+        };
+        using var viewModel = new VideoDetailViewModel(
+            new DesktopInteractionContextStub(), new ClipboardServiceStub(), settings, workflow,
+            new VideoDetailDownloadCoordinatorStub(), NullLogger<VideoDetailViewModel>.Instance);
+        var completion = WaitUntilExecutableAfterDisabled(viewModel.InputCommand);
+        const string address = "https://www.bilibili.com/video/BV1G1421D7mL";
+        viewModel.UiState.InputText = "【标题】" + address;
+        viewModel.InputCommand.Execute(null);
+        await completion.WaitAsync(TestContext.Current.CancellationToken).ConfigureAwait(true);
+        Assert.Equal(address, viewModel.UiState.InputText);
+        Assert.Equal(new BilibiliBvidInput(page.Bvid), workflow.CurrentInput);
+
+        completion = WaitUntilExecutableAfterDisabled(viewModel.InputCommand);
+        const string invalid = "分享 https://www.bilibili.com.invalid/video/BV1G1421D7mL";
+        viewModel.UiState.InputText = invalid;
+        viewModel.InputCommand.Execute(null);
+        await completion.WaitAsync(TestContext.Current.CancellationToken).ConfigureAwait(true);
+
+        Assert.Equal(1, workflow.OperationStartCount);
+        Assert.Equal(invalid, viewModel.UiState.InputText);
+        Assert.Equal(VideoDetailOperationStatus.Error, viewModel.UiState.OperationStatus);
+        Assert.Equal(VideoDetailDisplayState.Content, viewModel.UiState.DisplayState);
+        Assert.Same(info, viewModel.UiState.VideoInfoView);
+        Assert.Same(section, Assert.Single(viewModel.VideoSections));
+        Assert.Same(page, viewModel.UiState.SelectedVideoPage);
+        Assert.True(page.IsSelected);
+    }
+
+    [AvaloniaFact]
+    public async Task RefreshKeepsOnlyMatchingPagesAndANewPageRequestReplacesTheSelection()
+    {
+        EnsureProductLanguageResources();
+        using var settings = new SettingsStore(Path.Combine(
+            Path.GetTempPath(), $"downkyi-refresh-{Guid.NewGuid():N}.json"));
+        using var workflow = new VideoDetailWorkflowCoordinatorStub();
+        using var viewModel = new VideoDetailViewModel(
+            new DesktopInteractionContextStub(), new ClipboardServiceStub(), settings, workflow,
+            new VideoDetailDownloadCoordinatorStub(), NullLogger<VideoDetailViewModel>.Instance);
+        const string bvid = "BV17x411w7KC";
+        const string address = "https://www.bilibili.com/video/" + bvid;
+
+        async Task LoadAsync(string text, params VideoPage[] pages)
+        {
+            workflow.DetailResult = VideoDetailParseResult.From(new VideoInfoView(),
+                [new VideoSection { IsSelected = true, VideoPages = pages }]);
+            var completion = WaitUntilExecutableAfterDisabled(viewModel.InputCommand);
+            viewModel.UiState.InputText = text;
+            viewModel.InputCommand.Execute(null);
+            await completion.WaitAsync(TestContext.Current.CancellationToken).ConfigureAwait(true);
+        }
+
+        var first = new VideoPage { Bvid = bvid, Cid = 101, Page = 1 };
+        var second = new VideoPage { Bvid = bvid, Cid = 102, Page = 2, Name = "Second" };
+        await LoadAsync(address, first, second).ConfigureAwait(true);
+        Assert.True(first.IsSelected);
+        second.IsSelected = true;
+        workflow.ApplySearch("Second");
+        Assert.Same(second, Assert.Single(viewModel.VideoSections[0].VideoPages));
+        await LoadAsync("garbage").ConfigureAwait(true);
+
+        var added = new VideoPage { Bvid = bvid, Cid = 103, Page = 1 };
+        var refreshedSecond = new VideoPage { Bvid = bvid, Cid = 102, Page = 2 };
+        var refreshedFirst = new VideoPage { Bvid = bvid, Cid = 101, Page = 3 };
+        await LoadAsync("【标题】" + address, added, refreshedSecond, refreshedFirst).ConfigureAwait(true);
+        Assert.Equal(2, workflow.OperationStartCount);
+        Assert.False(added.IsSelected);
+        Assert.True(refreshedFirst.IsSelected);
+        Assert.True(refreshedSecond.IsSelected);
+
+        var target = new VideoPage { Bvid = bvid, Cid = 102, Page = 2 };
+        var other = new VideoPage { Bvid = bvid, Cid = 101, Page = 1 };
+        await LoadAsync(address + "?p=2", other, target).ConfigureAwait(true);
+        Assert.Same(target, viewModel.UiState.SelectedVideoPage);
+        Assert.False(other.IsSelected);
+        Assert.True(target.IsSelected);
+
+        var missing = new VideoPage { Bvid = bvid, Cid = 102, Page = 2 };
+        await LoadAsync(address + "?p=4", missing).ConfigureAwait(true);
+        Assert.False(missing.IsSelected);
+        Assert.Null(viewModel.UiState.SelectedVideoPage);
+
+        var different = new VideoPage { Bvid = "BV1G1421D7mL", Cid = 201, Page = 1 };
+        await LoadAsync(different.Bvid, missing, different).ConfigureAwait(true);
+        Assert.False(missing.IsSelected);
+        Assert.True(different.IsSelected);
+    }
+
+    [AvaloniaFact]
     public void BusyRecoveryInvalidatesEveryBusyDependentCommand()
     {
         DesktopTestResources.EnsureProductThemeResources();
@@ -354,6 +555,32 @@ public sealed class VideoDetailCommandStateTests
         await completion.WaitAsync(TestContext.Current.CancellationToken).ConfigureAwait(true);
         Assert.Equal(VideoDetailOperationStatus.Success, viewModel.UiState.OperationStatus);
         Assert.Equal(1, coordinator.AddRequestCount);
+    }
+
+    [AvaloniaFact]
+    public async Task DisposedVideoPageIgnoresLateDownloadCompletion()
+    {
+        EnsureProductLanguageResources();
+        using var settings = new SettingsStore(Path.Combine(
+            Path.GetTempPath(), $"downkyi-late-completion-{Guid.NewGuid():N}.json"));
+        using var workflow = new VideoDetailWorkflowCoordinatorStub();
+        var coordinator = new VideoDetailDownloadCoordinatorStub { WaitForRelease = true };
+        var interactions = new DesktopInteractionContextStub();
+        using var viewModel = new VideoDetailViewModel(interactions, new ClipboardServiceStub(), settings,
+            workflow, coordinator, NullLogger<VideoDetailViewModel>.Instance);
+        viewModel.UiState.VideoInfoView = new VideoInfoView();
+        var completion = WaitUntilExecutableAfterDisabled(viewModel.AddToDownloadCommand);
+        viewModel.AddToDownloadCommand.Execute(null);
+        await coordinator.AddRequested.Task.WaitAsync(TestContext.Current.CancellationToken).ConfigureAwait(true);
+
+        viewModel.Dispose();
+        var changes = 0;
+        viewModel.UiState.PropertyChanged += (_, _) => changes++;
+        coordinator.ReleaseAdd();
+        await completion.WaitAsync(TestContext.Current.CancellationToken).ConfigureAwait(true);
+
+        Assert.Equal(0, changes);
+        Assert.Empty(interactions.RecordedNotifications.Messages);
     }
 
     [AvaloniaFact]
@@ -631,13 +858,18 @@ public sealed class VideoDetailCommandStateTests
             NullLogger<VideoDetailViewModel>.Instance);
         var completion = WaitUntilExecutableAfterDisabled(viewModel.InputCommand);
 
-        viewModel.OnNavigatedTo(new AppNavigationContext(
+        var input = new BilibiliBvidInput("BV1G1421D7mL");
+        var navigation = new AppNavigationContext(
             AppNavigationRegion.Main,
             AppRoute.VideoDetail,
             AppRoute.Index,
-            new VideoNavigationPayload(new BilibiliBvidInput("BV1G1421D7mL")),
-            new AppNavigationParameters()));
+            new VideoNavigationPayload(input, SuppressDuplicate: true),
+            new AppNavigationParameters());
+        viewModel.OnNavigatedTo(navigation);
         await completion.WaitAsync(TestContext.Current.CancellationToken).ConfigureAwait(true);
+        Assert.Same(input, workflow.CurrentInput);
+        Assert.Equal(input.CanonicalUri.AbsoluteUri, viewModel.UiState.InputText);
+        viewModel.OnNavigatedTo(navigation);
 
         Assert.Equal(VideoDetailDisplayState.Content, viewModel.UiState.DisplayState);
         Assert.False(viewModel.UiState.IsBusy);
@@ -872,13 +1104,14 @@ public sealed class VideoDetailCommandStateTests
 
     private sealed class VideoDetailWorkflowCoordinatorStub : IVideoDetailWorkflowCoordinator
     {
+        private readonly VideoSearchState _searchState = new();
         private readonly CancellationTokenSource _operationCancellation = new();
         private int _version;
 
         public BilibiliMediaInput? CurrentInput { get; private set; } =
             new BilibiliBvidInput("BV17x411w7KC");
 
-        public VideoDetailParseResult DetailResult { get; init; } = VideoDetailParseResult.Empty;
+        public VideoDetailParseResult DetailResult { get; set; } = VideoDetailParseResult.Empty;
 
         public Exception? DetailException { get; init; }
 
@@ -905,19 +1138,20 @@ public sealed class VideoDetailCommandStateTests
 
         public void Reset()
         {
+            _searchState.Clear();
         }
 
-        public void SetInput(BilibiliMediaInput input)
-        {
-            CurrentInput = input;
-        }
+        public VideoSelectionSnapshot CaptureSelection() => _searchState.CaptureSelection();
 
         public void ApplySearch(string? searchText)
         {
+            _searchState.Apply(searchText);
         }
 
-        public async Task<VideoDetailParseResult> LoadDetailAsync(VideoDetailOperation operation)
+        public async Task<VideoDetailParseResult> LoadDetailAsync(
+            VideoDetailOperation operation, BilibiliMediaInput input)
         {
+            CurrentInput = input;
             if (DetailException != null)
             {
                 if (CancelCurrentOperationBeforeDetailFailure)
@@ -929,6 +1163,7 @@ public sealed class VideoDetailCommandStateTests
                 throw DetailException;
             }
 
+            _searchState.Reset(DetailResult.VideoSections);
             return DetailResult;
         }
 

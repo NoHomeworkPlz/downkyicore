@@ -23,12 +23,11 @@ internal interface IVideoDetailWorkflowCoordinator : IDisposable
 
     void Reset();
 
-    void SetInput(BilibiliMediaInput input);
-
     void ApplySearch(string? searchText);
 
-    Task<VideoDetailParseResult> LoadDetailAsync(VideoDetailOperation operation);
+    VideoSelectionSnapshot CaptureSelection();
 
+    Task<VideoDetailParseResult> LoadDetailAsync(VideoDetailOperation operation, BilibiliMediaInput input);
 }
 
 internal sealed class VideoDetailWorkflowCoordinator : IVideoDetailWorkflowCoordinator
@@ -86,21 +85,18 @@ internal sealed class VideoDetailWorkflowCoordinator : IVideoDetailWorkflowCoord
         _searchState.Clear();
     }
 
-    public void SetInput(BilibiliMediaInput input)
-    {
-        CurrentInput = input ?? throw new ArgumentNullException(nameof(input));
-    }
-
     public void ApplySearch(string? searchText)
     {
         _searchState.Apply(searchText);
     }
 
-    public async Task<VideoDetailParseResult> LoadDetailAsync(VideoDetailOperation operation)
+    public VideoSelectionSnapshot CaptureSelection() => _searchState.CaptureSelection();
+
+    public async Task<VideoDetailParseResult> LoadDetailAsync(
+        VideoDetailOperation operation, BilibiliMediaInput input)
     {
         EnsureCurrent(operation);
-        var input = CurrentInput
-            ?? throw new InvalidOperationException("A parsed media input is required before loading details.");
+        CurrentInput = input ?? throw new ArgumentNullException(nameof(input));
         var result = await _parseCoordinator.LoadDetailAsync(
             input,
             operation.CancellationToken).ConfigureAwait(false);

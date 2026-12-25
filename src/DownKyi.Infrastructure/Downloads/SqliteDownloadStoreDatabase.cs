@@ -1,3 +1,4 @@
+using DownKyi.Application.Lifetime;
 using DownKyi.Application.Time;
 using DownKyi.Domain.Results;
 using Microsoft.Data.Sqlite;
@@ -11,14 +12,27 @@ internal sealed class SqliteDownloadStoreDatabase : IDisposable
         LogLevel.Information,
         new EventId(1001, "DownloadStoreOrphanCleanup"),
         "Removed {Count} orphaned downloading records.");
+    private static readonly Action<ILogger, int, Exception?> LogCheckpointDeferred = LoggerMessage.Define<int>(
+        LogLevel.Debug,
+        new EventId(1002, "DownloadCheckpointDeferred"),
+        "SQLite deferred a passive download checkpoint (code {Code}).");
+
+    // At roughly six frames per small state change this leaves headroom below the
+    // normal 1,000-frame automatic checkpoint. The automatic safeguard stays on.
+    private const int CheckpointInterval = 128;
+    private const int QuietPeriodMilliseconds = 50;
+    private readonly Lock _maintenance = new();
+    private readonly Timer _checkpoint;
+    private int _commits;
+
     private readonly SqliteDownloadTaskStoreOptions _options;
     private readonly IClock _clock;
     private readonly ILogger _logger;
     private readonly Type _disposedObjectType;
     private readonly string _connectionString;
-    private readonly SemaphoreSlim _initializationGate = new(1, 1);
+    private readonly AsyncOperationGate _initializationGate = new(new SemaphoreSlim(1, 1));
     private volatile bool _initialized;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public SqliteDownloadStoreDatabase(
         SqliteDownloadTaskStoreOptions options,
@@ -37,6 +51,7 @@ internal sealed class SqliteDownloadStoreDatabase : IDisposable
             Pooling = true,
             DefaultTimeout = checked((int)Math.Ceiling(options.BusyTimeout.TotalSeconds))
         }.ToString();
+        _checkpoint = new Timer(RunCheckpoint, null, Timeout.Infinite, Timeout.Infinite);
     }
 
     public Task InitializeAsync(CancellationToken cancellationToken) =>
@@ -98,13 +113,13 @@ internal sealed class SqliteDownloadStoreDatabase : IDisposable
 
     public void Dispose()
     {
-        if (_disposed)
+        lock (_maintenance)
         {
-            return;
+            if (_disposed) return;
+            _disposed = true;
+            _checkpoint.Dispose();
+            _initializationGate.Dispose();
         }
-
-        _disposed = true;
-        _initializationGate.Dispose();
     }
 
     private async Task<OperationResult> ExecuteTransactionCoreAsync(
@@ -118,9 +133,10 @@ internal sealed class SqliteDownloadStoreDatabase : IDisposable
             : (SqliteTransaction)await connection
                 .BeginTransactionAsync(cancellationToken)
                 .ConfigureAwait(false);
+        OperationResult result;
         try
         {
-            var result = await operation(connection, transaction, cancellationToken).ConfigureAwait(false);
+            result = await operation(connection, transaction, cancellationToken).ConfigureAwait(false);
             if (result.IsSuccess)
             {
                 await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -129,13 +145,54 @@ internal sealed class SqliteDownloadStoreDatabase : IDisposable
             {
                 await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
             }
-
-            return result;
         }
         catch
         {
             await transaction.RollbackAsync(CancellationToken.None).ConfigureAwait(false);
             throw;
+        }
+
+        // Never wait for maintenance on a command. A one-shot callback coalesces
+        // requests, and a busy reader can leave frames for SQLite to finish later.
+        if (result.IsSuccess && Interlocked.Increment(ref _commits) >= CheckpointInterval &&
+            _maintenance.TryEnter())
+        {
+            try
+            {
+                if (!_disposed) _checkpoint.Change(QuietPeriodMilliseconds, Timeout.Infinite);
+            }
+            finally
+            {
+                _maintenance.Exit();
+            }
+        }
+
+        return result;
+    }
+
+    private void RunCheckpoint(object? state)
+    {
+        lock (_maintenance)
+        {
+            if (_disposed || Interlocked.Exchange(ref _commits, 0) < CheckpointInterval) return;
+            try
+            {
+                using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+                {
+                    DataSource = _options.DatabasePath,
+                    Mode = SqliteOpenMode.ReadWrite,
+                    Pooling = false,
+                    DefaultTimeout = 1
+                }.ToString());
+                connection.Open();
+                using var command = connection.CreateCommand();
+                command.CommandText = "PRAGMA main.wal_checkpoint(PASSIVE);";
+                command.ExecuteNonQuery();
+            }
+            catch (SqliteException exception)
+            {
+                LogCheckpointDeferred(_logger, exception.SqliteErrorCode, null);
+            }
         }
     }
 
@@ -243,9 +300,15 @@ internal sealed class SqliteDownloadStoreDatabase : IDisposable
         {
             await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
             using var command = connection.CreateCommand();
+            // WAL persists in the database. The other pragmas belong to each connection.
+            if (!_initialized)
+            {
+                command.CommandText = "PRAGMA journal_mode = WAL;";
+                await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             command.CommandText = """
                 PRAGMA foreign_keys = ON;
-                PRAGMA journal_mode = WAL;
                 PRAGMA synchronous = NORMAL;
                 PRAGMA temp_store = MEMORY;
                 """;

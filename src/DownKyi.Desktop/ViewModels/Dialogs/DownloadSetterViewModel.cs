@@ -130,6 +130,8 @@ internal sealed class DownloadSetterViewModel : BaseDialogViewModel, IAsyncDispo
 
             if (string.IsNullOrEmpty(_directory) || !Path.IsPathFullyQualified(_directory))
             {
+                DriveName = string.Empty;
+                DriveNameFreeSpace = string.Empty;
                 return;
             }
 
@@ -264,14 +266,9 @@ internal sealed class DownloadSetterViewModel : BaseDialogViewModel, IAsyncDispo
 
         UpdateDownloadAll();
 
-        DirectoryList = new ObservableCollection<string>(videoSettings.HistoryVideoRootPaths);
-        var directory = videoSettings.SaveVideoRootPath;
-        if (!DirectoryList.Contains(directory))
-        {
-            ListHelper.InsertUnique(DirectoryList, directory, 0);
-        }
-
-        Directory = directory;
+        DirectoryList = new ObservableCollection<string>(
+            videoSettings.HistoryVideoRootPaths.Distinct().Take(MaxDirectoryListCount));
+        SelectDirectory(videoSettings.SaveVideoRootPath, keepPosition: true);
 
         #endregion
     }
@@ -394,14 +391,23 @@ internal sealed class DownloadSetterViewModel : BaseDialogViewModel, IAsyncDispo
         }
         else
         {
-            ListHelper.InsertUnique(DirectoryList, directory, 0);
-            Directory = directory;
-
-            if (DirectoryList.Count > MaxDirectoryListCount)
-            {
-                DirectoryList.RemoveAt(MaxDirectoryListCount);
-            }
+            SelectDirectory(directory);
         }
+    }
+
+    private void SelectDirectory(string directory, bool keepPosition = false)
+    {
+        if (!keepPosition || !DirectoryList.Contains(directory))
+        {
+            ListHelper.InsertUnique(DirectoryList, directory, 0);
+        }
+
+        while (DirectoryList.Count > MaxDirectoryListCount)
+        {
+            DirectoryList.RemoveAt(DirectoryList.Count - 1);
+        }
+
+        Directory = directory;
     }
 
     private RelayCommand? _downloadAllCommand;
@@ -531,8 +537,7 @@ internal sealed class DownloadSetterViewModel : BaseDialogViewModel, IAsyncDispo
         }
 
         var selectedDirectory = Directory;
-        ListHelper.InsertUnique(DirectoryList, selectedDirectory, 0);
-        Directory = selectedDirectory;
+        SelectDirectory(selectedDirectory);
 
         var requestedContent = new DownloadContentSelection(
             DownloadAudio,
@@ -553,35 +558,43 @@ internal sealed class DownloadSetterViewModel : BaseDialogViewModel, IAsyncDispo
         var enabledSubtitlesInDialog = DownloadSubtitle && !_initialDownloadSubtitle;
         var changedSubtitleLanguage =
             SelectedSubtitleLanguagePreference.Value != _initialSubtitleLanguagePreference;
-        _settingsStore.Update(settings =>
+        VideoContentApplicationSettings SelectedContent(VideoContentApplicationSettings content) =>
+            IsInteractive ? content : content with
+            {
+                DownloadAudio = DownloadAudio,
+                DownloadVideo = DownloadVideo,
+                DownloadDanmaku = DownloadDanmaku,
+                DownloadSubtitle = DownloadSubtitle == _initialDownloadSubtitle
+                    ? content.DownloadSubtitle
+                    : DownloadSubtitle,
+                DownloadCover = DownloadCover,
+                PreferredSubtitleLanguage = !changedSubtitleLanguage
+                    && (HasSubtitleTracks || !enabledSubtitlesInDialog)
+                    ? content.PreferredSubtitleLanguage
+                    : SelectedSubtitleLanguagePreference.Value,
+                PreferredSubtitleType = SelectedSubtitleTypePreference.Value == _initialSubtitleTypePreference
+                    ? content.PreferredSubtitleType
+                    : SelectedSubtitleTypePreference.Value
+            };
+
+        // Reading the immutable snapshot avoids waiting behind a settings flush on repeat downloads.
+        var video = _settingsStore.Current.Video;
+        if (video.SaveVideoRootPath != selectedDirectory ||
+            video.Content != SelectedContent(video.Content) ||
+            !video.HistoryVideoRootPaths.SequenceEqual(DirectoryList))
         {
-            var content = settings.Video.Content;
-            return settings with
+            var history = DirectoryList.ToImmutableArray();
+            _settingsStore.Update(settings => settings with
             {
                 Video = settings.Video with
                 {
-                    SaveVideoRootPath = Directory,
-                    HistoryVideoRootPaths = DirectoryList.ToImmutableArray(),
-                    Content = IsInteractive ? content : content with
-                    {
-                        DownloadAudio = DownloadAudio,
-                        DownloadVideo = DownloadVideo,
-                        DownloadDanmaku = DownloadDanmaku,
-                        DownloadSubtitle = DownloadSubtitle == _initialDownloadSubtitle
-                            ? content.DownloadSubtitle
-                            : DownloadSubtitle,
-                        DownloadCover = DownloadCover,
-                        PreferredSubtitleLanguage = !changedSubtitleLanguage
-                            && (HasSubtitleTracks || !enabledSubtitlesInDialog)
-                            ? content.PreferredSubtitleLanguage
-                            : SelectedSubtitleLanguagePreference.Value,
-                        PreferredSubtitleType = SelectedSubtitleTypePreference.Value == _initialSubtitleTypePreference
-                            ? content.PreferredSubtitleType
-                            : SelectedSubtitleTypePreference.Value
-                    }
+                    SaveVideoRootPath = selectedDirectory,
+                    HistoryVideoRootPaths = history,
+                    Content = SelectedContent(settings.Video.Content)
                 }
-            };
-        });
+            });
+        }
+
         CloseDialog(AppDialogOutcome.Accepted, DownloadSettingsDialog.EncodeResult(
             Directory, requestedContent, selectedIds, defaultTrackId));
     }

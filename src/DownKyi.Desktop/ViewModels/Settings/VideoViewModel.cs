@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Collections.Specialized;
 using System.Linq;
 using CommunityToolkit.Mvvm.Input;
 using DownKyi.Application.Desktop;
@@ -48,13 +49,7 @@ internal partial class VideoViewModel : ViewModelBase
 
         AudioQualityList = PlaybackQualityCatalog.GetAudioPreferences();
 
-        SelectedFileName.CollectionChanged += (sender, e) =>
-        {
-            var fileName = SelectedFileName.Select(item => item.Id).ToImmutableArray();
-            var updated = UpdateVideo(settings => settings with { FileNameParts = fileName });
-            var isSucceed = updated.FileNameParts.SequenceEqual(fileName);
-            PublishTip(isSucceed);
-        };
+        SelectedFileName.CollectionChanged += OnFileNameChanged;
 
         foreach (var item in Enum.GetValues<FileNamePart>()
                      .Where(item => item != FileNamePart.None))
@@ -154,17 +149,7 @@ internal partial class VideoViewModel : ViewModelBase
             DownloadAll = false;
         }
 
-        var fileNameParts = videoSettings.FileNameParts;
-        SelectedFileName.Clear();
-        foreach (var fileNamePart in fileNameParts.Select(x => new DisplayFileNamePart()
-        {
-            Id = x,
-            Title = DisplayFileNamePart(x),
-        }))
-        {
-            SelectedFileName.Add(fileNamePart);
-        }
-
+        LoadFileNameParts(videoSettings.FileNameParts);
         SelectedFileNamePartTimeFormat = videoSettings.FileNamePartTimeFormat;
 
         var orderFormat = videoSettings.OrderFormat;
@@ -305,30 +290,25 @@ internal partial class VideoViewModel : ViewModelBase
 
     private void SetVideoContent()
     {
-        var updated = UpdateVideo(settings => settings with
+        VideoContentApplicationSettings SelectedContent(VideoContentApplicationSettings content)
         {
-            Content = settings.Content with
+            var keepUnspecified = !DownloadSubtitle &&
+                                  content.PreferredSubtitleLanguage == SubtitleLanguagePreference.Unspecified;
+            return content with
             {
                 DownloadAudio = DownloadAudio,
                 DownloadVideo = DownloadVideo,
                 DownloadDanmaku = DownloadDanmaku,
-                DownloadSubtitle = DownloadSubtitle,
+                DownloadSubtitle = keepUnspecified ? content.DownloadSubtitle : DownloadSubtitle,
                 DownloadCover = DownloadCover,
                 GenerateMovieMetadata = GenerateMovieMetadata,
-                PreferredSubtitleLanguage = SelectedSubtitleLanguagePreference.Value,
-                PreferredSubtitleType = SelectedSubtitleTypePreference.Value
-            }
-        });
-        var isSucceed = updated.Content == new VideoContentApplicationSettings(
-            DownloadAudio,
-            DownloadVideo,
-            DownloadDanmaku,
-            DownloadSubtitle,
-            DownloadCover,
-            GenerateMovieMetadata,
-            SelectedSubtitleLanguagePreference.Value,
-            SelectedSubtitleTypePreference.Value);
-        PublishTip(isSucceed);
+                PreferredSubtitleLanguage = keepUnspecified ? content.PreferredSubtitleLanguage : SelectedSubtitleLanguagePreference.Value,
+                PreferredSubtitleType = keepUnspecified ? content.PreferredSubtitleType : SelectedSubtitleTypePreference.Value
+            };
+        }
+
+        var updated = UpdateVideo(settings => settings with { Content = SelectedContent(settings.Content) });
+        PublishTip(updated.Content == SelectedContent(updated.Content));
     }
 
     private VideoApplicationSettings UpdateVideo(
@@ -338,6 +318,27 @@ internal partial class VideoViewModel : ViewModelBase
         {
             Video = update(settings.Video)
         }).Video;
+    }
+
+    private void LoadFileNameParts(ImmutableArray<FileNamePart> parts)
+    {
+        SelectedFileName.CollectionChanged -= OnFileNameChanged;
+        try
+        {
+            SelectedFileName.ReplaceRange(parts.Select(part =>
+                new DisplayFileNamePart { Id = part, Title = DisplayFileNamePart(part) }));
+        }
+        finally
+        {
+            SelectedFileName.CollectionChanged += OnFileNameChanged;
+        }
+    }
+
+    private void OnFileNameChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        var parts = SelectedFileName.Select(item => item.Id).ToImmutableArray();
+        var updated = UpdateVideo(settings => settings with { FileNameParts = parts });
+        PublishTip(updated.FileNameParts.SequenceEqual(parts));
     }
 
     private static string DisplayFileNamePart(FileNamePart item)

@@ -52,6 +52,97 @@ public sealed class DownloadTaskProjectionStoreResumeTests : IDisposable
     }
 
     [Fact]
+    public async Task ImmediateResumeStopsTheOldExecutionWithoutFailingTheQueuedTask()
+    {
+        using var fixture = new LiveProjectionFixture(_directory);
+        using var settings = new TestSettingsStore();
+        await fixture.InitializeAsync();
+        var token = TestContext.Current.CancellationToken;
+        var execution = new DownloadExecutionContextFactory(fixture.Projections, settings.Store).Create(fixture.Id);
+        execution.EnsureActive(token);
+        var pause = fixture.Projections.GetPauseSignal(fixture.Id);
+        Assert.NotNull(pause);
+        Assert.False(pause.IsCompleted);
+
+        await fixture.Writer.PauseAsync(fixture.Id, token);
+        Assert.True(pause.IsCompletedSuccessfully);
+        Assert.Throws<DownloadPausedException>(() => execution.EnsureActive(token));
+        await fixture.Writer.ResumeAsync(fixture.Id, token);
+        Assert.Throws<DownloadPausedException>(() => execution.EnsureActive(token));
+        await fixture.Writer.ConfirmPausedIfPausingAsync(fixture.Id, token);
+        Assert.Equal(DownloadPhase.Queued, fixture.Projections.GetRequiredSnapshot(fixture.Id).Phase);
+        Assert.True(fixture.Projections.GetPauseSignal(fixture.Id)?.IsCompletedSuccessfully);
+        await fixture.Writer.StartAsync(fixture.Id, token);
+        var nextPause = fixture.Projections.GetPauseSignal(fixture.Id);
+        Assert.NotNull(nextPause);
+        Assert.False(nextPause.IsCompleted);
+    }
+
+    [Fact]
+    public async Task TransferStageSurvivesFileAndProgressCommitsAndPausedSpeedIsHiddenAfterRestore()
+    {
+        using var fixture = new LiveProjectionFixture(_directory);
+        await fixture.InitializeAsync();
+        var token = TestContext.Current.CancellationToken;
+        await fixture.Writer.UpdateActivityAsync(fixture.Id, string.Empty, "parsing", token);
+        fixture.Projections.UpdatePresentation(fixture.Id, item =>
+        {
+            item.DownloadContent = "video";
+            item.DownloadStatusTitle = "transferring";
+        });
+        await fixture.Writer.RecordTransferFileAsync(fixture.Id, "video", "sample.m4s", token);
+        await fixture.Writer.UpdateProgressAsync(fixture.Id,
+            new DownloadProgress(40, 40, 100, 1024, "40/100", "1 KB/s"), token);
+        await fixture.Projections.FlushPresentationAsync();
+        Assert.Equal("transferring", fixture.Item.DownloadStatusTitle);
+        Assert.Equal("video", fixture.Item.DownloadContent);
+        Assert.Equal("1 KB/s", fixture.Item.SpeedDisplay);
+
+        await fixture.Writer.PauseAsync(fixture.Id, token);
+        await fixture.Writer.ConfirmPausedIfPausingAsync(fixture.Id, token);
+        await fixture.Projections.FlushPresentationAsync();
+        var restored = DownloadTaskProjectionMapper.ToDownloadingItem(fixture.Projections.GetRequiredSnapshot(fixture.Id));
+        foreach (var item in new[] { fixture.Item, restored })
+        {
+            Assert.Null(item.SpeedDisplay);
+            Assert.Equal(40, item.Progress);
+            Assert.Equal(1024, item.Downloading.MaxSpeed);
+        }
+    }
+
+    [Fact]
+    public async Task ResumingKeepsProgressUntilTheTransferReportsButAnotherTrackStartsEmpty()
+    {
+        using var fixture = new LiveProjectionFixture(_directory);
+        using var settings = new TestSettingsStore();
+        await fixture.InitializeAsync();
+        var token = TestContext.Current.CancellationToken;
+        await fixture.Writer.RecordTransferFileAsync(fixture.Id, "audio", "audio.m4s", token);
+        await fixture.Writer.UpdateProgressAsync(fixture.Id,
+            new DownloadProgress(40, 40, 100, 1024, "40/100", "1 KB/s"), token);
+        var presenter = new DownloadActivityPresenter(fixture.Projections, fixture.Writer);
+        var context = new DownloadExecutionContextFactory(fixture.Projections, settings.Store).Create(fixture.Id);
+        await presenter.ShowParsingAsync(context, token);
+        await fixture.Projections.FlushPresentationAsync();
+        Assert.Equal(40, fixture.Item.Progress);
+        presenter.ShowTransferActivity(context, "audio", isAudio: true);
+        await fixture.Projections.FlushPresentationAsync();
+        Assert.Equal(40, fixture.Item.Progress);
+        Assert.Equal("40/100", fixture.Item.DownloadingFileSize);
+        Assert.Equal("Preparing to resume…", fixture.Item.SpeedDisplay);
+        fixture.Projections.PublishLiveProgress(fixture.Id,
+            new DownloadProgress(50, 50, 100, 2048, "50/100", "2 KB/s"));
+        await fixture.Projections.FlushPresentationAsync();
+        Assert.Equal("2 KB/s", fixture.Item.SpeedDisplay);
+
+        presenter.ShowTransferActivity(context, "video", isAudio: false);
+        await fixture.Projections.FlushPresentationAsync();
+        Assert.Equal(0, fixture.Item.Progress);
+        Assert.True(string.IsNullOrEmpty(fixture.Item.DownloadingFileSize));
+        Assert.True(string.IsNullOrEmpty(fixture.Item.SpeedDisplay));
+    }
+
+    [Fact]
     public async Task BufferedLiveProgressCannotOverwriteCommittedPause()
     {
         using var fixture = new LiveProjectionFixture(_directory);
@@ -129,19 +220,19 @@ public sealed class DownloadTaskProjectionStoreResumeTests : IDisposable
             await writer.StartAsync(id, TestContext.Current.CancellationToken);
             var backend = new PausingTransferBackend();
             var coordinator = new DownloadTransferCoordinator(backend, new DownloadRetryPolicy(),
-                TimeProvider.System, NullLogger<DownloadTransferCoordinator>.Instance);
+                TimeProvider.System, NullLogger<DownloadTransferCoordinator>.Instance,
+                watchdog: DownloadTransferWatchdog.Default with { PollInterval = TimeSpan.FromMinutes(1) });
             var request = DownloadTransferRequestFactory.Create(id, ["https://media.invalid/file"],
                 _directory, _directory, "media", 100, projections, writer, static () => { },
                 TestContext.Current.CancellationToken);
 
-            var transfer = coordinator.TransferAsync(request,
-
-                TestContext.Current.CancellationToken);
+            var transfer = coordinator.TransferAsync(request, TestContext.Current.CancellationToken);
             await backend.Started.Task.ConfigureAwait(true);
             Assert.Equal(60, item.Progress);
             Assert.Equal(0, projections.GetRequiredSnapshot(id).Progress.Percentage);
             await writer.PauseAsync(id, TestContext.Current.CancellationToken);
-            Assert.Equal(DownloadTransferOutcome.Paused, (await transfer.ConfigureAwait(true)).Outcome);
+            var result = await transfer.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            Assert.Equal(DownloadTransferOutcome.Paused, result.Outcome);
             Assert.True(backend.Stopped);
             await writer.ConfirmPausedIfPausingAsync(id, TestContext.Current.CancellationToken);
 

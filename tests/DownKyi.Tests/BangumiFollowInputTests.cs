@@ -14,6 +14,43 @@ namespace DownKyi.Tests;
 
 public sealed class BangumiFollowInputTests
 {
+    [Fact]
+    public void MissingFollowPageReturnsToTheNewLastPage()
+    {
+        using var settings = new TestSettingsStore();
+        var navigation = new TestNavigationService();
+        var requests = new List<string>();
+        var client = new TestBilibiliApiClient
+        {
+            GetStringAsyncHandler = (request, _) =>
+            {
+                requests.Add(Query(new Uri(request.RequestAddress), "pn"));
+                return Task.FromResult(requests.Count switch
+                {
+                    1 => """{"code":0,"data":{"total":45,"list":[{"season_id":1,"title":"first"}]}}""",
+                    2 => """{"code":0,"data":{"total":16,"list":[]}}""",
+                    3 => """{"code":0,"data":{"total":16,"list":[{"season_id":16,"title":"remaining"}]}}""",
+                    _ => throw new InvalidOperationException("Unexpected follow-up request.")
+                });
+            }
+        };
+        var coordinator = new UserSpacePageCoordinator(TestLoginCookieStore.Empty, settings.Store,
+            new TestWbiKeyProvider(), navigation, NullLogger<UserSpacePageCoordinator>.Instance, client);
+        using var page = new MyBangumiFollowViewModel(new TestDesktopInteractionContext(navigation),
+            new RecordingDownloads(), coordinator, NullLogger<MyBangumiFollowViewModel>.Instance);
+        page.OnNavigatedTo(new AppNavigationContext(AppNavigationRegion.Main, AppRoute.MyBangumiFollow,
+            AppRoute.MySpace, 42L, new AppNavigationParameters(new Dictionary<string, object?> { ["Parameter"] = 42L })));
+        Assert.Equal(3, page.Pager.Count);
+
+        page.Pager.Current = 3;
+
+        Assert.Equal(["1", "3", "2"], requests);
+        Assert.Equal(2, page.Pager.Count);
+        Assert.Equal(2, page.Pager.Current);
+        Assert.True(page.IsEnabled);
+        Assert.Equal("remaining", Assert.Single(page.Medias).Title);
+    }
+
     private static readonly string[] SeasonRequests = ["/pgc/view/web/season"];
     private static readonly string[] MediaRequests = ["/pgc/review/user", "/pgc/view/web/season"];
 
@@ -101,13 +138,24 @@ public sealed class BangumiFollowInputTests
             viewModel.DownloadCommandGate);
 
         Assert.Equal(onlySelected, downloads.OnlySelected);
-        Assert.Equal(expectedInputs, downloads.Items.Select(item => item.Input));
-        Assert.Equal([true, false, true, true], downloads.Items.Select(item => item.IsSelected));
-        Assert.Equal(["known season", "missing season", "invalid season", "season only"],
-            downloads.Items.Select(item => item.DisplayName));
+        BilibiliMediaInput[] requestedInputs = onlySelected
+            ? [expectedInputs[0], expectedInputs[2], expectedInputs[3]]
+            : expectedInputs;
+        Assert.Equal(requestedInputs, downloads.Items.Select(item => item.Input));
+        if (onlySelected)
+        {
+            Assert.All(downloads.Items, item => Assert.True(item.IsSelected));
+            Assert.Equal(["known season", "invalid season", "season only"], downloads.Items.Select(item => item.DisplayName));
+        }
+        else
+        {
+            Assert.Equal([true, false, true, true], downloads.Items.Select(item => item.IsSelected));
+            Assert.Equal(["known season", "missing season", "invalid season", "season only"],
+                downloads.Items.Select(item => item.DisplayName));
+        }
 
         var factory = new ContentInfoServiceFactory(settings.Store, new NoTags(), new TestWbiKeyProvider(), client);
-        long[] expectedSeasons = [2001, 2002, 2003, 2004];
+        long[] expectedSeasons = onlySelected ? [2001, 2003, 2004] : [2001, 2002, 2003, 2004];
         for (var index = 0; index < downloads.Items.Count; index++)
         {
             requests.Clear();

@@ -4,6 +4,7 @@ using System.IO;
 using DownKyi.Application.Downloads;
 using DownKyi.Application.Settings;
 using DownKyi.Domain.Downloads;
+using DownKyi.Utils;
 
 namespace DownKyi.Services.Download;
 
@@ -18,18 +19,16 @@ internal static class DownloadOutputLayout
         int audioCodecId)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(outputBasePath);
-        if (hasVideo)
-        {
-            return outputBasePath + ".mp4";
-        }
+        return outputBasePath + GetMediaExtension(hasVideo, audioCodecId);
+    }
 
-        return outputBasePath + (audioCodecId switch
+    internal static string GetMediaExtension(bool hasVideo, int audioCodecId) =>
+        hasVideo ? ".mp4" : audioCodecId switch
         {
             FlacAudioCodecId => ".flac",
             DolbyAudioCodecId => ".mp4",
             _ => ".m4a"
-        });
-    }
+        };
 
     public static string GetDurlMediaPath(string outputBasePath)
     {
@@ -74,11 +73,12 @@ internal static class DownloadOutputLayout
         return outputs;
     }
 
-    public static string GetSubtitleTrackPath(string outputBasePath, string languageDescription)
+    public static string GetSubtitleTrackPath(
+        string outputBasePath, string languageDescription, string trackSuffix = "")
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(outputBasePath);
         ArgumentNullException.ThrowIfNull(languageDescription);
-        return $"{outputBasePath}_{languageDescription}.srt";
+        return OutputFileName.AppendSuffix($"{outputBasePath}_{languageDescription}", trackSuffix + ".srt");
     }
 
     public static string GetDefaultSubtitlePath(string outputBasePath)

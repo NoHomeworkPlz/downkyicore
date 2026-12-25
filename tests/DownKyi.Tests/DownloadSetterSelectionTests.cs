@@ -1,5 +1,6 @@
 using System.Collections.Specialized;
 using DownKyi.Application.Desktop;
+using DownKyi.Application.Settings;
 using DownKyi.Domain.Downloads;
 using DownKyi.Services.Download;
 using DownKyi.ViewModels.Dialogs;
@@ -9,6 +10,97 @@ namespace DownKyi.Tests;
 
 public sealed class DownloadSetterSelectionTests
 {
+    [Theory]
+    [InlineData(20)]
+    [InlineData(24)]
+    public async Task NewDefaultDirectoryKeepsOnlyTwentyRecentEntriesOnSubmit(int previousCount)
+    {
+        using var settings = new TestSettingsStore();
+        var selected = Path.Combine(Path.GetTempPath(), "new-default");
+        var history = Enumerable.Range(0, previousCount).Select(i => $"previous-{i}").ToArray();
+        settings.Store.Update(current => current with
+        {
+            Video = current.Video with { SaveVideoRootPath = selected, HistoryVideoRootPaths = [.. history] }
+        });
+        var dialog = new DownloadSetterViewModel(
+            new TestDesktopInteractionContext().Notifications, new StubFilePickerService(), settings.Store,
+            new UnusedSubtitleTrackLoader(), NullLogger<DownloadSetterViewModel>.Instance);
+        await using var lifetime = dialog.ConfigureAwait(true);
+        dialog.OnDialogOpened(DownloadSettingsDialog.CreateRequestForPage(null));
+
+        dialog.DownloadCommand.Execute(null);
+
+        Assert.Equal(history.Take(19).Prepend(selected), settings.Store.Current.Video.HistoryVideoRootPaths);
+        Assert.Equal(settings.Store.Current.Video.HistoryVideoRootPaths, dialog.DirectoryList);
+        Assert.Equal(selected, dialog.Directory);
+    }
+
+    [Fact]
+    public async Task ClearingDownloadSelectionAlsoClearsDisplayedDiskSpace()
+    {
+        using var settings = new TestSettingsStore();
+        var dialog = new DownloadSetterViewModel(
+            new TestDesktopInteractionContext().Notifications, new StubFilePickerService(), settings.Store,
+            new UnusedSubtitleTrackLoader(), NullLogger<DownloadSetterViewModel>.Instance);
+        await using var lifetime = dialog.ConfigureAwait(true);
+        dialog.Directory = Path.GetTempPath();
+        Assert.NotEmpty(dialog.DriveNameFreeSpace);
+        dialog.Directory = string.Empty;
+        Assert.Empty(dialog.DriveNameFreeSpace);
+        Assert.Empty(dialog.DriveName);
+    }
+
+    [Fact]
+    public async Task RepeatedDownloadSkipsOnlyUnchangedPreferencesAndStillSubmitsEveryItem()
+    {
+        using var initial = new TestSettingsStore();
+        using var settings = new CountingSettings(initial.Store.Current);
+        var interaction = new TestDesktopInteractionContext();
+        var path = Path.Combine(Path.GetTempPath(), "download-choice");
+        var submitted = 0;
+        foreach (var withCover in new[] { false, false, true, true })
+        {
+            var dialog = new DownloadSetterViewModel(
+                interaction.Notifications, new StubFilePickerService(), settings,
+                new UnusedSubtitleTrackLoader(), NullLogger<DownloadSetterViewModel>.Instance);
+            await using var lifetime = dialog.ConfigureAwait(true);
+            dialog.OnDialogOpened(DownloadSettingsDialog.CreateRequestForPage(null));
+            dialog.Directory = path;
+            dialog.DownloadVideo = true;
+            dialog.DownloadCover = withCover;
+            dialog.CloseRequested += (_, result) =>
+            {
+                Assert.Equal(withCover, DownloadSettingsDialog.DecodeResult(result)!.Value.RequestedContent.Cover);
+                submitted++;
+            };
+            dialog.DownloadCommand.Execute(null);
+            Assert.Equal(path, settings.Current.Video.SaveVideoRootPath);
+            Assert.Equal(withCover, settings.Current.Video.Content.DownloadCover);
+        }
+
+        Assert.Equal(4, submitted);
+        Assert.Equal(2, settings.Updates);
+    }
+
+    private sealed class CountingSettings(ApplicationSettings current) : ISettingsStore
+    {
+        public ApplicationSettings Current { get; private set; } = current;
+        public int Updates { get; private set; }
+
+        public ApplicationSettings Update(Func<ApplicationSettings, ApplicationSettings> update)
+        {
+            Updates++;
+            return Current = update(Current);
+        }
+
+        public Task<SettingsCommitResult> CommitAsync(Func<ApplicationSettings, ApplicationSettings> update,
+            CancellationToken cancellationToken = default) => throw new NotSupportedException();
+
+        public Task FlushAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public void Dispose() { }
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+    }
+
     [Fact]
     public async Task InteractiveDownloadAllowsSidecarsWithoutChangingOrdinaryPreferences()
     {

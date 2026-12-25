@@ -28,16 +28,21 @@ using DownKyi.Infrastructure.Downloads;
 using DownKyi.Infrastructure.Logging;
 using DownKyi.Infrastructure.Settings;
 using DownKyi.Infrastructure.Storage;
+using DownKyi.Infrastructure.Storage.Database;
+using DownKyi.Infrastructure.Time;
 using DownKyi.Platform;
 using DownKyi.Presentation;
 using DownKyi.Services;
 using DownKyi.Services.Account;
 using DownKyi.Services.Download;
+using DownKyi.Services.Friends;
 using DownKyi.Services.Media;
 using DownKyi.Services.UserSpace;
 using DownKyi.ViewModels;
+using DownKyi.ViewModels.Friends;
 using DownKyi.ViewModels.Settings;
 using DownKyi.Views;
+using DownKyi.Views.Friends;
 using DownKyi.Views.Settings;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
@@ -51,6 +56,149 @@ namespace DownKyi.Desktop.Tests;
 
 public sealed class UiSmokeTests
 {
+    [AvaloniaFact]
+    public void FollowingListShowsItsOwnProgressUntilTheInnerRequestCompletes()
+    {
+        DesktopTestResources.EnsureProductThemeResources();
+        DesktopTestResources.EnsureDownloadProjectionResources();
+        var path = Path.Combine(Path.GetTempPath(), $"downkyi-friends-{Guid.NewGuid():N}.json");
+        try
+        {
+            using var settings = new SettingsStore(path);
+            var source = new PendingFollowingPage();
+            using var vm = new FollowingViewModel(new DesktopInteractionContextStub(), source, settings,
+                NullLogger<FollowingViewModel>.Instance);
+            var view = new ViewFollowing { DataContext = vm };
+            var window = new Window { Content = view };
+            try
+            {
+                window.Show();
+                vm.OnNavigatedTo(new AppNavigationContext(AppNavigationRegion.Friends, AppRoute.Following,
+                    AppRoute.Friends, null, new AppNavigationParameters(new Dictionary<string, object?>
+                    {
+                        ["mid"] = 42L,
+                        ["isFirst"] = true
+                    })));
+                Dispatcher.UIThread.RunJobs();
+                var panel = Assert.Single(view.GetVisualDescendants().OfType<StackPanel>(),
+                    p => Grid.GetColumn(p) == 1 && p.Children.OfType<DownKyi.CustomControl.Loading>().Any());
+                Assert.False(vm.LoadingVisibility);
+                Assert.True(vm.ContentLoadingVisibility);
+                Assert.True(panel.IsVisible);
+
+                source.Page.SetResult([]);
+                Dispatcher.UIThread.RunJobs();
+                Assert.False(panel.IsVisible);
+                Assert.True(vm.ContentNoDataVisibility);
+            }
+            finally
+            {
+                source.Page.TrySetCanceled();
+                window.Close();
+            }
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    private sealed class PendingFollowingPage : IFriendRelationCoordinator
+    {
+        public TaskCompletionSource<IReadOnlyList<RelationFollowInfo>> Page { get; } = new();
+
+        public Task<FollowingOverview> LoadFollowingOverviewAsync(
+            long mid, bool includePrivateGroups, CancellationToken cancellationToken) =>
+            Task.FromResult(new FollowingOverview(new UserRelationStat { Following = 1 }, []));
+
+        public Task<IReadOnlyList<RelationFollowInfo>> LoadFollowingPageAsync(
+            long mid, FollowingListKind kind, long tagId, int page, int pageSize, CancellationToken cancellationToken) =>
+            Page.Task;
+
+        public Task<RelationFollow?> LoadFollowerPageAsync(
+            long mid, int page, int pageSize, CancellationToken cancellationToken) => throw new NotSupportedException();
+    }
+
+    [AvaloniaFact]
+    public Task DisposingBeforeQueuedUiWorkDoesNotReopenNotificationsOrStartDialogs() =>
+        CheckQueuedWindowWorkAsync(closeWindow: true);
+
+    [AvaloniaFact]
+    public Task DisablingClipboardDuringDebouncePreventsNavigation() =>
+        CheckQueuedWindowWorkAsync(closeWindow: false);
+
+    private static async Task CheckQueuedWindowWorkAsync(bool closeWindow)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var directory = Directory.CreateTempSubdirectory("downkyi-queued-ui-");
+        try
+        {
+            using var settings = new SettingsStore(Path.Combine(directory.FullName, "settings.json"));
+            settings.Update(s => s with
+            {
+                About = s.About with { AutoUpdateWhenLaunch = AllowStatus.No },
+                Basic = s.Basic with { IsListenClipboard = AllowStatus.Yes }
+            });
+            using var navigation = new AvaloniaNavigationService(
+                route => new NavigationProbe(route), static action => action());
+            var notifications = new NotificationServiceStub();
+            using var clipboard = new ClipboardMonitorStub();
+            using var client = new HttpClient();
+            var startup = new WindowStartupStub();
+            using var vm = new MainWindowViewModel(navigation, notifications, new DialogServiceStub(), settings,
+                clipboard, new SearchService(settings, navigation),
+                new DownKyi.Infrastructure.Versioning.VersionCheckerService(client, "owner", "repo"),
+                startup, startup, NullLogger<MainWindowViewModel>.Instance);
+            vm.Activate();
+            var initial = vm.MainContent;
+            notifications.Show("queued");
+            if (closeWindow)
+            {
+                vm.Dispose();
+                Dispatcher.UIThread.RunJobs();
+                Assert.False(vm.MessageVisibility);
+                Assert.NotEqual("queued", vm.Message);
+                Assert.Equal(0, startup.Checks);
+                Assert.Equal(0, clipboard.SubscriptionCount);
+            }
+            else
+            {
+                clipboard.Raise("BV17x411w7KC");
+                settings.Update(s => s with { Basic = s.Basic with { IsListenClipboard = AllowStatus.No } });
+                clipboard.SetEnabled(false);
+                await Task.Delay(TimeSpan.FromMilliseconds(600), token).ConfigureAwait(true);
+                Dispatcher.UIThread.RunJobs();
+                Assert.Same(initial, vm.MainContent);
+                Assert.Equal("queued", vm.Message);
+                Assert.Equal(1, startup.Checks);
+            }
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    private sealed class WindowStartupStub : IDownloadRuntimeAvailability, DownKyi.Services.Migration.ILegacyUpgradeCoordinator
+    {
+        public int Checks { get; private set; }
+
+        public bool IsUpgradeRequired()
+        {
+            Checks++;
+            return false;
+        }
+
+        public Task<DownKyi.Services.Migration.LegacyUpgradeResult> UpgradeAsync(
+            IProgress<DownKyi.Services.Migration.LegacyUpgradeProgress> progress,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public void EnsureAcceptingTasks() { }
+
+        public Task<DownloadRuntimeStartupOutcome> WaitForStartupOutcomeAsync(CancellationToken cancellationToken = default)
+            => Task.FromResult(DownloadRuntimeStartupOutcome.Ready());
+    }
+
     [AvaloniaFact]
     public void AvaloniaFactRunsOnOwnedDispatcher()
     {
@@ -183,6 +331,37 @@ public sealed class UiSmokeTests
     }
 
     [AvaloniaFact]
+    public async Task LatePublicationFailureCannotUnlockTheNewPage()
+    {
+        DesktopTestResources.EnsureProductThemeResources();
+        using var navigation = new AvaloniaNavigationService(_ => new NavigationProbe(AppRoute.Publication), action => action());
+        var coordinator = new PublicationPageCoordinatorStub(navigation);
+        var previous = new TaskCompletionSource<PublicationPageSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var current = new TaskCompletionSource<PublicationPageSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        coordinator.PendingPages.Enqueue(previous.Task);
+        coordinator.PendingPages.Enqueue(current.Task);
+        using var model = new PublicationViewModel(new DesktopInteractionContextStub(navigation),
+            new ContentDownloadCoordinatorStub(), coordinator, NullLogger<PublicationViewModel>.Instance);
+        var context = new AppNavigationContext(AppNavigationRegion.Main, AppRoute.Publication,
+            AppRoute.Index, PublicationNavigationPayload.All(42), new AppNavigationParameters());
+        model.OnNavigatedTo(context);
+        model.OnNavigatedFrom(context);
+        model.OnNavigatedTo(context);
+
+        previous.SetException(new HttpRequestException("Late failure"));
+        await Dispatcher.UIThread.InvokeAsync(static () => { }, DispatcherPriority.Background);
+        Assert.False(model.SearchCommand.CanExecute(null));
+        Assert.True(model.LoadingVisibility);
+        Assert.False(model.NoDataVisibility);
+
+        current.SetResult(new PublicationPageSnapshot([], 0));
+        await Dispatcher.UIThread.InvokeAsync(static () => { }, DispatcherPriority.Background);
+        Assert.True(model.SearchCommand.CanExecute(null));
+        Assert.False(model.LoadingVisibility);
+        Assert.True(model.NoDataVisibility);
+    }
+
+    [AvaloniaFact]
     public async Task PublicationPageUsesOpaqueDynamicVideoCursorsWithoutSearch()
     {
         await AvaloniaTestDispatcher.RunAsync(() =>
@@ -212,8 +391,11 @@ public sealed class UiSmokeTests
             Assert.Equal("BV1dynamic01", Assert.Single(publication.Medias).Bvid);
             Assert.Equal(2, publication.Pager.Count);
 
+            var pageSizes = new List<int>();
+            publication.Medias.CollectionChanged += (_, _) => pageSizes.Add(publication.Medias.Count);
             publication.Pager.Current = 2;
 
+            Assert.Equal([0, 1], pageSizes);
             Assert.Equal(new string?[] { null, "next.offset" }, coordinator.DynamicOffsets);
             Assert.Equal("BV1dynamic02", Assert.Single(publication.Medias).Bvid);
             Assert.Equal(2, publication.Pager.Count);
@@ -476,6 +658,8 @@ public sealed class UiSmokeTests
                 window.UpdateLayout();
 
                 Assert.Equal([1, 2], coordinator.RequestedPages);
+                Assert.True(coordinator.OnlySelected);
+                Assert.Equal(series.Medias[0].Bvid, Assert.Single(coordinator.SubmittedItems).Bvid);
                 Assert.Equal(string.Empty, series.DownloadPreparationProgressText);
                 Assert.True(series.LoadingMoreVisibility);
                 Assert.True(series.DownloadCommandGate.IsExecuting);
@@ -603,7 +787,10 @@ public sealed class UiSmokeTests
                 navigation.Navigate(new AppNavigationRequest(AppRoute.MyFavorites, AppRoute.Index, 42L));
                 favorites.InputSearchText = "needle";
                 favorites.SearchCommand.Execute(null);
+                var pageSizes = new List<int>();
+                favorites.Medias.CollectionChanged += (_, _) => pageSizes.Add(favorites.Medias.Count);
                 favorites.Pager.Current = 2;
+                Assert.Equal([1], pageSizes);
                 var originalMedia = Assert.Single(favorites.Medias);
 
                 navigation.Navigate(new AppNavigationRequest(
@@ -1219,8 +1406,14 @@ public sealed class UiSmokeTests
                 using var store = new SettingsStore(path);
                 var initial = store.Current.Basic;
                 var variant = application.RequestedThemeVariant;
-                using var basic = new BasicViewModel(new DesktopInteractionContextStub(), store,
-                    new DesktopThemeController(store), new ClipboardMonitorStub());
+                var interactions = new DesktopInteractionContextStub();
+                using var lifetime = new ApplicationCancellation();
+                var backups = new DatabaseBackupPresenter(new DatabaseBackupStore(path, new SystemClock()),
+                    interactions.Dialogs, new AvaloniaPlatformLauncher(new AvaloniaDesktopContext(),
+                        NullLogger<AvaloniaPlatformLauncher>.Instance), interactions.Notifications,
+                    lifetime, NullLogger<DatabaseBackupPresenter>.Instance);
+                using var basic = new BasicViewModel(interactions, store,
+                    new DesktopThemeController(store), new ClipboardMonitorStub(), backups);
                 var context = new AppNavigationContext(AppNavigationRegion.Settings, AppRoute.SettingsBasic,
                     AppRoute.Settings, null, new AppNavigationParameters());
                 basic.OnNavigatedTo(context);
@@ -1228,6 +1421,8 @@ public sealed class UiSmokeTests
                 window.Content = view;
                 window.Show();
                 window.UpdateLayout();
+                Assert.Same(backups.OpenFolderCommand, view.FindControl<Button>("OpenDatabaseBackupFolderButton")!.Command);
+                Assert.Same(backups.ClearCommand, view.FindControl<Button>("ClearDatabaseBackupsButton")!.Command);
                 var options = view.GetVisualDescendants().OfType<RadioButton>()
                     .Where(button => button.GroupName == "HomePageTheme")
                     .ToDictionary(button => Assert.IsType<HomePageTheme>(button.CommandParameter));
@@ -1544,9 +1739,11 @@ public sealed class UiSmokeTests
     public async Task StorageMaintenanceHostedServiceStopsWithApplicationCancellation()
     {
         using var cancellation = new ApplicationCancellation();
+        var clock = new SystemClock();
         var service = new StorageMaintenanceHostedService(
             cancellation,
-            NullLogger<StorageMaintenanceHostedService>.Instance);
+            NullLogger<StorageMaintenanceHostedService>.Instance,
+            new DatabaseBackupStore(ApplicationStorage.GetDbPath(), clock), clock);
 
         await service.StartAsync(TestContext.Current.CancellationToken);
         await service.StopAsync(TestContext.Current.CancellationToken);
@@ -1806,6 +2003,8 @@ public sealed class UiSmokeTests
 
         public List<string?> DynamicOffsets { get; } = [];
 
+        public Queue<Task<PublicationPageSnapshot>> PendingPages { get; } = new();
+
         public Task<PublicationPageSnapshot> LoadPublicationPageAsync(
             long mid,
             int page,
@@ -1817,6 +2016,7 @@ public sealed class UiSmokeTests
             cancellationToken.ThrowIfCancellationRequested();
             LastKeyword = keyword;
             LastPage = page;
+            if (PendingPages.TryDequeue(out var pending)) return pending;
             var key = (keyword ?? string.Empty, page);
             if (!_medias.TryGetValue(key, out var media))
             {

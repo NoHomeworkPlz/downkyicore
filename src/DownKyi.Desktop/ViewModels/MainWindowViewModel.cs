@@ -19,6 +19,7 @@ using DownKyi.Services.Media;
 using DownKyi.Services.Migration;
 using DownKyi.Services.Startup;
 using DownKyi.ViewModels.Dialogs;
+using DownKyi.ViewModels.Toolbox;
 using Microsoft.Extensions.Logging;
 
 namespace DownKyi.ViewModels;
@@ -37,6 +38,7 @@ internal sealed class MainWindowViewModel : ObservableObject, IDisposable
     private readonly ILegacyUpgradeCoordinator _legacyUpgradeCoordinator;
     private readonly IDownloadRuntimeAvailability _downloadRuntimeAvailability;
     private readonly DownloadStoreRecoveryPresenter? _downloadStoreRecoveryPresenter;
+    private readonly DatabaseBackupPresenter? _databaseBackups;
     private readonly ILogger<MainWindowViewModel> _logger;
     private readonly CancellationTokenSource _lifetimeCancellation = new();
     private readonly CancellationToken _lifetimeToken;
@@ -107,7 +109,10 @@ internal sealed class MainWindowViewModel : ObservableObject, IDisposable
         _lifetimeCancellation.Cancel();
 
         _notificationService.NotificationRaised -= NotificationServiceOnNotificationRaised;
-        _clipboardMonitor.Changed -= ClipboardMonitorOnChanged;
+        if (_activated)
+        {
+            _clipboardMonitor.Changed -= ClipboardMonitorOnChanged;
+        }
         _navigationService.NavigationChanged -= NavigationServiceOnNavigationChanged;
 
         _clipboardDebounceCancellation?.Cancel();
@@ -145,7 +150,8 @@ internal sealed class MainWindowViewModel : ObservableObject, IDisposable
         IDownloadRuntimeAvailability downloadRuntimeAvailability,
         ILogger<MainWindowViewModel> logger,
         DownloadStoreRecoveryPresenter? downloadStoreRecoveryPresenter = null,
-        ContentDownloadBatchOwner? downloadConfirmations = null)
+        ContentDownloadBatchOwner? downloadConfirmations = null,
+        DatabaseBackupPresenter? databaseBackups = null)
     {
         _navigationService = navigationService ?? throw new ArgumentNullException(nameof(navigationService));
         _notificationService = notificationService ?? throw new ArgumentNullException(nameof(notificationService));
@@ -159,6 +165,7 @@ internal sealed class MainWindowViewModel : ObservableObject, IDisposable
         _downloadRuntimeAvailability = downloadRuntimeAvailability
             ?? throw new ArgumentNullException(nameof(downloadRuntimeAvailability));
         _downloadStoreRecoveryPresenter = downloadStoreRecoveryPresenter;
+        _databaseBackups = databaseBackups;
         DownloadConfirmations = downloadConfirmations;
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _lifetimeToken = _lifetimeCancellation.Token;
@@ -182,14 +189,13 @@ internal sealed class MainWindowViewModel : ObservableObject, IDisposable
         _clipboardMonitor.Changed += ClipboardMonitorOnChanged;
         _navigationService.Navigate(pendingStartupNavigation
             ?? new AppNavigationRequest(AppRoute.Index, Parameter: "start"));
-        if (!string.IsNullOrWhiteSpace(pendingStartupInput)
-            && MainContent is IndexViewModel index)
-        {
-            index.InputText = pendingStartupInput;
-        }
-
         if (!string.IsNullOrWhiteSpace(pendingStartupInput))
         {
+            if (MainContent is IndexViewModel index)
+            {
+                index.InputText = pendingStartupInput;
+            }
+
             _searchService.BiliInput(
                 pendingStartupInput,
                 AppRoute.Index,
@@ -202,6 +208,11 @@ internal sealed class MainWindowViewModel : ObservableObject, IDisposable
     {
         Dispatcher.UIThread.Post(() =>
         {
+            if (_lifetimeToken.IsCancellationRequested)
+            {
+                return;
+            }
+
             MessageVisibility = true;
 
             _oldMessage = Message;
@@ -243,8 +254,7 @@ internal sealed class MainWindowViewModel : ObservableObject, IDisposable
 
     private void ClipboardMonitorOnChanged(object? sender, ClipboardTextChangedEventArgs e)
     {
-        var isListenClipboard = _settingsStore.Current.Basic.IsListenClipboard;
-        if (isListenClipboard != AllowStatus.Yes)
+        if (_lifetimeToken.IsCancellationRequested || _settingsStore.Current.Basic.IsListenClipboard != AllowStatus.Yes)
         {
             return;
         }
@@ -269,13 +279,22 @@ internal sealed class MainWindowViewModel : ObservableObject, IDisposable
 
         await Dispatcher.UIThread.InvokeAsync(() =>
         {
-            if (!cancellationToken.IsCancellationRequested)
+            if (cancellationToken.IsCancellationRequested || _lifetimeToken.IsCancellationRequested ||
+                _settingsStore.Current.Basic.IsListenClipboard != AllowStatus.Yes)
             {
-                _searchService.BiliInput(
-                    text,
-                    AppRoute.Index,
-                    suppressDuplicateVideoNavigation: true);
+                return;
             }
+
+            if (MainContent is ToolboxViewModel &&
+                _navigationService.GetActiveView(AppNavigationRegion.Toolbox) is BiliHelperViewModel)
+            {
+                return;
+            }
+
+            _searchService.BiliInput(
+                text,
+                AppRoute.Index,
+                suppressDuplicateVideoNavigation: true);
         });
     }
 
@@ -299,7 +318,7 @@ internal sealed class MainWindowViewModel : ObservableObject, IDisposable
 
     private void StartStartupDialogs()
     {
-        if (_startupDialogsTask != null)
+        if (_lifetimeToken.IsCancellationRequested || _startupDialogsTask != null)
         {
             return;
         }
@@ -335,6 +354,11 @@ internal sealed class MainWindowViewModel : ObservableObject, IDisposable
             return;
         }
 
+        if (_databaseBackups != null && legacyDiagnostic == null && downloadDiagnostic?.AllowsDownloadStoreReset != true)
+        {
+            await _databaseBackups.ShowPendingAsync(_lifetimeToken).ConfigureAwait(true);
+            if (_lifetimeToken.IsCancellationRequested) return;
+        }
         await CheckForUpdatesAsync().ConfigureAwait(true);
     }
 
@@ -468,8 +492,7 @@ internal sealed class MainWindowViewModel : ObservableObject, IDisposable
         try
         {
             var about = _settingsStore.Current.About;
-            var isAutoUpdate = about.AutoUpdateWhenLaunch != AllowStatus.Yes;
-            if (isAutoUpdate) return;
+            if (about.AutoUpdateWhenLaunch != AllowStatus.Yes) return;
             var release = await _versionChecker
                 .GetLatestReleaseAsync(
                     about.IsReceiveBetaVersion == AllowStatus.Yes,

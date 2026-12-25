@@ -27,8 +27,10 @@ internal sealed class DownloadTaskProjectionStore : IDisposable, IAsyncDisposabl
     private readonly ILogger<DownloadTaskProjectionStore> _logger;
     private readonly CancellationToken _shutdownToken;
     private readonly Lock _presentationGate = new();
+    private readonly AsyncOperationGate _historyMutation = new(new SemaphoreSlim(1, 1));
     private Task _presentationUpdates = Task.CompletedTask;
     private readonly Dictionary<DownloadTaskId, PendingLiveProgress> _pendingProgress = new();
+    private readonly Dictionary<DownloadTaskId, TaskCompletionSource> _pauseSignals = new();
     private readonly ConcurrentDictionary<DownloadTaskId, DownloadTask> _snapshots = new();
     private readonly ConcurrentDictionary<DownloadTaskId, DownloadingItem> _downloadingProjections = new();
     private volatile bool _disposed;
@@ -137,6 +139,21 @@ internal sealed class DownloadTaskProjectionStore : IDisposable, IAsyncDisposabl
         return items;
     }
 
+    internal async Task ApplyHistoryMutationAsync(Func<Task> change, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(change);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        await _historyMutation.WaitAsync(cancellationToken).ConfigureAwait(true);
+        try
+        {
+            await change().ConfigureAwait(true);
+        }
+        finally
+        {
+            _historyMutation.Release();
+        }
+    }
+
     public async Task ClearDownloadedAsync(CancellationToken cancellationToken = default)
     {
         var result = await _history.ClearAsync(cancellationToken).ConfigureAwait(true);
@@ -157,6 +174,24 @@ internal sealed class DownloadTaskProjectionStore : IDisposable, IAsyncDisposabl
     {
         ArgumentNullException.ThrowIfNull(taskId);
         return _snapshots.TryGetValue(taskId, out task);
+    }
+
+    internal Task? GetPauseSignal(DownloadTaskId taskId)
+    {
+        lock (_presentationGate)
+        {
+            if (_disposed || !_snapshots.TryGetValue(taskId, out var task)) return null;
+            if (task.Phase is DownloadPhase.Pausing or DownloadPhase.Paused or DownloadPhase.Queued) return Task.CompletedTask;
+            if (task.Phase != DownloadPhase.Downloading) return null;
+
+            // Share one signal across transfers in this run. A resumed run gets a fresh signal.
+            if (!_pauseSignals.TryGetValue(taskId, out var signal))
+            {
+                signal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _pauseSignals.Add(taskId, signal);
+            }
+            return signal.Task;
+        }
     }
 
     public DownloadingItem GetRequiredDownloadingProjection(DownloadTaskId taskId)
@@ -259,8 +294,10 @@ internal sealed class DownloadTaskProjectionStore : IDisposable, IAsyncDisposabl
         {
             _disposed = true;
             _pendingProgress.Clear();
+            _pauseSignals.Clear();
         }
         _tasks.TaskChanged -= OnTaskChanged;
+        _historyMutation.Dispose();
         _downloadingProjections.Clear();
         _snapshots.Clear();
     }
@@ -291,6 +328,7 @@ internal sealed class DownloadTaskProjectionStore : IDisposable, IAsyncDisposabl
             lock (_presentationGate)
             {
                 _pendingProgress.Remove(args.TaskId);
+                _pauseSignals.Remove(args.TaskId);
                 _snapshots.TryRemove(args.TaskId, out _);
                 _downloadingProjections.TryRemove(args.TaskId, out _);
             }
@@ -326,6 +364,11 @@ internal sealed class DownloadTaskProjectionStore : IDisposable, IAsyncDisposabl
             else
             {
                 _snapshots[task.Id] = task;
+            }
+            if (task.Phase != DownloadPhase.Downloading && _pauseSignals.Remove(task.Id, out var signal) &&
+                task.Phase is DownloadPhase.Pausing or DownloadPhase.Paused)
+            {
+                signal.TrySetResult();
             }
             UpdatePresentation(task.Id, item => DownloadTaskProjectionMapper.Apply(task, item, preceding));
         }

@@ -83,7 +83,8 @@ internal static class DownloadTaskProjectionMapper
         {
             item.Metadata = ToMovieMetadata(task.Plan.NfoRequest);
         }
-        item.IsToggleVisible = !task.Transfer.HasLegacyProvenance
+        item.IsToggleVisible = task.Phase is not (DownloadPhase.Completed or DownloadPhase.Canceled or DownloadPhase.Deleted)
+                               && !task.Transfer.HasLegacyProvenance
                                && (task.Phase != DownloadPhase.Failed
                                    || task.Failure is not { IsTransient: false }
                                    || task.Failure.Code is "download.playback.selection-unavailable"
@@ -105,18 +106,33 @@ internal static class DownloadTaskProjectionMapper
             downloading.MaxSpeed = task.Transfer.MaximumBytesPerSecond;
         }
         downloading.DownloadBase = item.DownloadBase;
-        item.DownloadContent = task.Transfer.ActiveContent;
-        item.DownloadStatusTitle = MapStatusText(task);
+        ApplyActivity(task, item, preceding);
+
+        var status = MapPhase(task.Phase);
+        if (downloading.DownloadStatus != status)
+        {
+            downloading.DownloadStatus = status;
+            item.NotifyStatusChanged();
+        }
+    }
+
+    private static void ApplyActivity(DownloadTask task, DownloadingItem item, DownloadTask? preceding)
+    {
+        if (preceding == null || preceding.Phase != task.Phase ||
+            preceding.Transfer.ActiveContent != task.Transfer.ActiveContent ||
+            preceding.Transfer.StatusText != task.Transfer.StatusText ||
+            preceding.Failure != task.Failure)
+        {
+            item.DownloadContent = task.Transfer.ActiveContent;
+            item.DownloadStatusTitle = MapStatusText(task);
+        }
         if (preceding == null || preceding.Progress != task.Progress)
         {
             ApplyLiveProgress(task.Progress, item);
         }
-
-        var status = MapPhase(task.Phase);
-        if (preceding == null || downloading.DownloadStatus != status)
+        if (task.Phase is not (DownloadPhase.Downloading or DownloadPhase.Pausing))
         {
-            downloading.DownloadStatus = status;
-            item.Downloading = downloading;
+            item.SpeedDisplay = null;
         }
     }
 

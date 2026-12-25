@@ -11,6 +11,64 @@ namespace DownKyi.Desktop.Tests;
 public sealed class ToolboxLookupLifetimeTests
 {
     [AvaloniaFact]
+    public async Task EditingTheQueryRemovesTheOldLinkAndRejectsItsLateResult()
+    {
+        using var fixture = new Fixture();
+        fixture.Navigation.Navigate(new AppNavigationRequest(AppRoute.Toolbox));
+        await DrainAsync().ConfigureAwait(true);
+        var helper = fixture.Helper;
+        helper.DanmakuUserId = "first";
+        helper.UserMid = "previous";
+        helper.FindDanmakuSenderCommand.Execute(null);
+        var request = Assert.Single(fixture.Coordinator.Requests);
+        helper.DanmakuUserId = "second";
+        Assert.Null(helper.UserMid);
+        Assert.True(request.Token.IsCancellationRequested);
+        request.Response.SetResult("late");
+        await DrainAsync().ConfigureAwait(true);
+        Assert.Null(helper.UserMid);
+    }
+
+    [AvaloniaFact]
+    public async Task QueuedInitialNavigationDoesNotReplaceAnExplicitToolSelection()
+    {
+        using var fixture = new Fixture();
+        fixture.Navigation.Navigate(new AppNavigationRequest(AppRoute.Toolbox));
+        var parent = fixture.Parent;
+        parent.SelectTabId = 1;
+        parent.LeftTabHeadersCommand.Execute(parent.TabHeaders[1]);
+        var selected = fixture.Navigation.GetActiveView(AppNavigationRegion.Toolbox);
+        Assert.NotNull(selected);
+        await DrainAsync().ConfigureAwait(true);
+        Assert.Same(selected, fixture.Navigation.GetActiveView(AppNavigationRegion.Toolbox));
+        Assert.Equal(1, parent.SelectTabId);
+    }
+
+    [AvaloniaFact]
+    public void EditingAnIdentifierClearsOnlyThePreviousConversion()
+    {
+        using var fixture = new Fixture();
+        using var helper = new BiliHelperViewModel(new InteractionStub(fixture.Navigation),
+            new BiliHelperCoordinator(), new Launcher(), NullLogger<BiliHelperViewModel>.Instance);
+
+        helper.Avid = "av170001";
+        Assert.Equal("BV17x411w7KC", helper.Bvid);
+        Assert.True(helper.GotoWebCommand.CanExecute(null));
+        helper.Bvid = "BV17x411w7K0";
+        Assert.Equal("BV17x411w7K0", helper.Bvid);
+        Assert.Empty(helper.Avid);
+        Assert.False(helper.GotoWebCommand.CanExecute(null));
+
+        helper.Bvid = "https://www.bilibili.com/video/BV17x411w7KC?share_source=copy_web";
+        Assert.Equal("av170001", helper.Avid);
+        Assert.True(helper.GotoWebCommand.CanExecute(null));
+        helper.Avid = "av";
+        Assert.Equal("av", helper.Avid);
+        Assert.Empty(helper.Bvid);
+        Assert.False(helper.GotoWebCommand.CanExecute(null));
+    }
+
+    [AvaloniaFact]
     public async Task LeavingParentCancelsLookupAndReturningStartsWithANewManualAttempt()
     {
         using var fixture = new Fixture();

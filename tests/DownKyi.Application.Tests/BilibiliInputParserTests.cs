@@ -32,6 +32,7 @@ public sealed class BilibiliInputParserTests
     [InlineData("https://www.bilibili.com/cheese/play/ss205", typeof(BilibiliCheeseSeasonInput))]
     [InlineData("https://www.bilibili.com/cheese/play/ep3489", typeof(BilibiliCheeseEpisodeInput))]
     [InlineData("https://www.bilibili.com/medialist/detail/ml1329019876", typeof(BilibiliFavoritesInput))]
+    [InlineData("HTTPS://www.bilibili.com/zh-Hant/medialist/play/ml1329019876/", typeof(BilibiliFavoritesInput))]
     [InlineData("https://www.bilibili.com/medialist/play/ml1329019876/BV17x411w7KC", typeof(BilibiliFavoritesInput))]
     [InlineData("https://space.bilibili.com/928123/upload/video", typeof(BilibiliUserSpaceInput))]
     [InlineData("https://www.bilibili.com/list/3546801722362343", typeof(BilibiliPublicationInput))]
@@ -41,11 +42,12 @@ public sealed class BilibiliInputParserTests
         Assert.Equal(expectedType, BilibiliInputParser.Parse(input)?.GetType());
     }
 
-    [Fact]
-    public void ParseReturnsStructuredValuesAndCanonicalAddress()
+    [Theory]
+    [InlineData("https://www.bilibili.com/list/42?sid=99")]
+    [InlineData("https://www.bilibili.com/zh-Hant/list/42/?ignore=a=b&&%53iD=%39%39&flag#sid=100")]
+    public void ParseReturnsStructuredValuesAndCanonicalAddress(string address)
     {
-        var series = Assert.IsType<BilibiliSeriesInput>(
-            BilibiliInputParser.Parse("https://www.bilibili.com/list/42?sid=99"));
+        var series = Assert.IsType<BilibiliSeriesInput>(BilibiliInputParser.Parse(address));
 
         Assert.Equal(42, series.Mid);
         Assert.Equal(99, series.SeriesId);
@@ -53,7 +55,21 @@ public sealed class BilibiliInputParserTests
     }
 
     [Theory]
+    [InlineData("https://m.bilibili.com/video/av170001?p=2#reply", "av170001")]
+    [InlineData("https://b23.tv/BV17x411w7KC?share_source=copy_web&%70=%32", "BV17x411w7KC")]
+    public void VideoPageIsPartOfTheCanonicalInput(string address, string id)
+    {
+        var video = Assert.IsAssignableFrom<BilibiliVideoInput>(BilibiliInputParser.Parse(address));
+        Assert.Equal(2, video.Page);
+        Assert.Equal($"https://www.bilibili.com/video/{id}?p=2", video.CanonicalUri.AbsoluteUri);
+        Assert.Equal(video, BilibiliInputParser.Parse(video.CanonicalUri.AbsoluteUri));
+    }
+
+    [Theory]
     [InlineData(null)]
+    [InlineData("https://www.bilibili.com/video/BV17x411w7KC?p=0")]
+    [InlineData("https://www.bilibili.com/video/BV17x411w7KC?p=2&p=3")]
+    [InlineData("https://www.bilibili.com/video/av170001?p=2147483648")]
     [InlineData("")]
     [InlineData("not-a-video")]
     [InlineData("BV17x411w7K-")]
@@ -67,9 +83,16 @@ public sealed class BilibiliInputParserTests
     [InlineData("https://www.bilibili.com/foo/video/BV17x411w7KC")]
     [InlineData("https://www.bilibili.com/video//BV17x411w7KC")]
     [InlineData("https://www.bilibili.com/video%2FBV17x411w7KC")]
+    [InlineData("https://www.bilibili.com/s/list/42")]
+    [InlineData("https://www.bilibili.com/zh-Hans/s/video/BV17x411w7KC")]
+    [InlineData("https://www.bilibili.com/medialist/detail/ml100/BV17x411w7KC")]
+    [InlineData("https://www.bilibili.com/medialist/play/ml100/invalid")]
     [InlineData("https://b23.tv/video/BV17x411w7KC")]
     [InlineData("https://space.bilibili.com/928123/fans")]
     [InlineData("https://www.bilibili.com/list/42?sid=99&sid=100")]
+    [InlineData("https://www.bilibili.com/list/42?sid=99&&%53iD=%39%39")]
+    [InlineData("https://www.bilibili.com/list/42?flag&sid")]
+    [InlineData("https://www.bilibili.com/list/42?sid=99=100")]
     [InlineData("https://www.bilibili.com/list/42?sid=invalid")]
     public void ParseRejectsUnsupportedOrDeceptiveInput(string? input)
     {
