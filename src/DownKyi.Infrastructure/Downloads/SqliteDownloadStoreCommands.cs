@@ -93,7 +93,7 @@ internal sealed class SqliteDownloadStoreCommands(SqliteDownloadStoreDatabase da
 
                 return OperationResult.Success();
             },
-            cancellationToken);
+            cancellationToken, index => index.SetActive(task));
     }
 
     public Task<OperationResult> CompleteAsync(
@@ -146,7 +146,11 @@ internal sealed class SqliteDownloadStoreCommands(SqliteDownloadStoreDatabase da
 
                 return OperationResult.Success();
             },
-            cancellationToken);
+            cancellationToken, index =>
+            {
+                index.RemoveActive(task.Id);
+                index.AddHistory(history);
+            });
     }
 
     public async Task<OperationResult> CompleteStagingCleanupAsync(
@@ -172,6 +176,7 @@ internal sealed class SqliteDownloadStoreCommands(SqliteDownloadStoreDatabase da
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(history);
+        var inserted = false;
         return _database.ExecuteTransactionAsync(
             async (connection, transaction, token) =>
             {
@@ -193,6 +198,7 @@ internal sealed class SqliteDownloadStoreCommands(SqliteDownloadStoreDatabase da
                 if (await DownloadHistorySqlWriter.InsertAsync(connection, transaction, history, token)
                         .ConfigureAwait(false))
                 {
+                    inserted = true;
                     return OperationResult.Success();
                 }
 
@@ -210,40 +216,81 @@ internal sealed class SqliteDownloadStoreCommands(SqliteDownloadStoreDatabase da
                     return DownloadStoreOperationResults.Conflict(history.Id, "has no matching readable history");
                 }
 
-                _ = DownloadHistoryRecordMapper.Read(reader);
+                _ = new DownloadHistoryRecordMapper().Read(reader);
                 return OperationResult.Success();
             },
-            cancellationToken);
+            cancellationToken, index =>
+            {
+                if (inserted) index.AddHistory(history);
+            });
     }
 
-    public async Task<OperationResult> DeleteAsync(
+    public Task<OperationResult> DeleteAsync(
         DownloadTaskId taskId,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(taskId);
-        using var connection = await _database.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = "DELETE FROM download_base WHERE id = @id";
-        command.Parameters.AddWithValue("@id", taskId.Value);
-        var changed = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        return changed == 0
-            ? DownloadStoreOperationResults.NotFound(taskId)
-            : OperationResult.Success();
+        return _database.ExecuteTransactionAsync(
+            async (connection, transaction, token) =>
+            {
+                using var command = connection.CreateCommand();
+                command.Transaction = transaction;
+                command.CommandText = "DELETE FROM download_base WHERE id = @id";
+                command.Parameters.AddWithValue("@id", taskId.Value);
+                var changed = await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
+                return changed == 0
+                    ? DownloadStoreOperationResults.NotFound(taskId)
+                    : OperationResult.Success();
+            },
+            cancellationToken, index => index.RemoveActive(taskId));
     }
 
-    public async Task<OperationResult> DeleteHistoryAsync(
+    public Task<OperationResult> DeleteHistoryAsync(
         DownloadTaskId taskId,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(taskId);
-        using var connection = await _database.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        using var command = connection.CreateCommand();
-        command.CommandText = "DELETE FROM download_history WHERE id = @id";
-        command.Parameters.AddWithValue("@id", taskId.Value);
-        var changed = await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
-        return changed == 0
-            ? DownloadStoreOperationResults.NotFound(taskId)
-            : OperationResult.Success();
+        DownloadDuplicateKey? key = null;
+        var unreadable = false;
+        return _database.ExecuteTransactionAsync(
+            async (connection, transaction, token) =>
+            {
+                using var command = connection.CreateCommand();
+                command.Transaction = transaction;
+                const string delete = "DELETE FROM download_history WHERE id = @id RETURNING ";
+                const string visible = """
+                    , NOT EXISTS (
+                        SELECT 1 FROM download_quarantine
+                        WHERE source_table = 'download_history' AND record_id = @id) AS visible
+                    """;
+                // Until the scan has validated this row, it may be a corrupt copy of a valid key.
+                var indexed = _database.DuplicateIndex.HistoryCount.HasValue;
+                if (indexed) command.CommandText = delete + "cid, requested_content" + visible;
+                else command.CommandText = delete + "*" + visible;
+                command.Parameters.AddWithValue("@id", taskId.Value);
+                using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(false);
+                if (!await reader.ReadAsync(token).ConfigureAwait(false))
+                    return DownloadStoreOperationResults.NotFound(taskId);
+
+                if (reader.GetBoolean(reader.GetOrdinal("visible")))
+                {
+                    try
+                    {
+                        var mapper = new DownloadHistoryRecordMapper();
+                        key = indexed ? mapper.ReadDuplicateKey(reader) : mapper.ReadIndexEntry(reader);
+                    }
+                    catch (DownloadRecordCorruptException)
+                    {
+                        unreadable = true;
+                    }
+                }
+                return OperationResult.Success();
+            },
+            cancellationToken, index =>
+            {
+                if (unreadable) index.InvalidateHistory();
+                else if (key.HasValue) index.RemoveHistory(key.Value);
+            });
     }
 
     public Task<OperationResult> ClearHistoryAsync(CancellationToken cancellationToken)
@@ -258,6 +305,6 @@ internal sealed class SqliteDownloadStoreCommands(SqliteDownloadStoreDatabase da
                 await command.ExecuteNonQueryAsync(token).ConfigureAwait(false);
                 return OperationResult.Success();
             },
-            cancellationToken);
+            cancellationToken, static index => index.ClearHistory());
     }
 }
